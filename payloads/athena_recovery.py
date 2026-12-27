@@ -58,7 +58,7 @@ def select_action(tests, base, force_reload=False):
     histories = []
     for p in sorted(tests.glob("Athena_Live_Run_*/journal.json")):
         # The separate Turn 3 controller verifies its own stage-3 receipts.
-        if p.parent.name.startswith(("Athena_Live_Run_Turn3_","Athena_Live_Run_Turn4_","Athena_Live_Run_Turn5_")):
+        if p.parent.name.startswith(("Athena_Live_Run_Turn3_","Athena_Live_Run_Turn4_","Athena_Live_Run_Turn5_","Athena_Live_Run_Turn6_")):
             continue
         j = read_json(p)
         a, c = j.get("apply_started_stage", 0), j.get("completed_stage", 0)

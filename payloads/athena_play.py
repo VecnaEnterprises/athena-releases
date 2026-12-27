@@ -6,7 +6,7 @@ from pathlib import Path
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
 SETUP_SHA="f7514ac648ddd52b81eaa69abf1ef41a88788752db0bb89255214057ce855a86"
 PRIOR_FINAL_SHA="f6ea4ecdea782b94d8b09093af9dbba2107fe1b01598c76ad5eb696b02430c7d"
-JAR_SHA="8a90c37a507dca9e348cf7651ce0276ce338a549ba62c73aa15a04a9ab03d3e6"
+JAR_SHA="97057144a38bc7e636fa930c3049155254b0ff0b5093696e6c75fcdce54e3078"
 CAMPAIGN_PREFIX="BattleForMoscow_Autonomous_"
 FIRST_FINAL_SHA="d92d0fdfadfd47e1ae400768e74dbf025f242afcf44ffe55f6870867082fc24f"
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -105,9 +105,15 @@ def scoped_reload_system(base,recovery,evidence,dest):
                 proc=subprocess.Popen(args,cwd=self.app,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
             self.owned_pid=proc.pid
             return proc
+        def check_private(self,pid,source):
+            self.check_command(pid,source)
+            output=subprocess.run([str(self.jcmd),str(pid),"VM.system_properties"],capture_output=True,text=True,timeout=15,check=True).stdout
+            home=[x.split("=",1)[1] for x in output.splitlines() if x.startswith("user.home=")]
+            expected=str(campaign_run(source)/"private-home")
+            require(len(home)==1 and home[0] in (expected,expected.replace(" ","\\ ")),"Player is not the isolated campaign instance")
         def adopt(self,pid):
             require(self.owned_pid is None and pid in self.all_players(),"Recorded reload Player not available")
-            self.check_command(pid,dest)
+            self.check_private(pid,dest)
             self.owned_pid=pid
             return recovery.AttachedPlayer(pid,self)
     return ScopedSystem()
@@ -182,7 +188,7 @@ def select_run(base,parent,recovery):
             archives[run.name]=(sha,base.digest(path))
         else:
             require(pending is None and n==runs[-1][0],"More than one unresolved campaign; no new game")
-            check_history(base,run,state) # refuses uncertain native applies, never replay
+            check_history(base,run,state,allow_pending=state.get("apply_intent") is not None)
             pending=(run,path,state)
     if pending:return pending,archives,False
     n=(runs[-1][0]+1) if runs else 1
@@ -192,10 +198,10 @@ def verify_archives(base,parent,recovery,archives):
     for name,(sha,jhash) in archives.items():
         run=parent/name;path,state=journal_for(run,recovery)
         require(validate_archive(base,run,state)==sha and base.digest(path)==jhash,"Archived campaign changed: "+name)
-def check_history(base,run,state):
+def check_history(base,run,state,allow_pending=False):
     c=state.get("completed_stage");a=state.get("apply_started_stage")
     require(type(c) is int and type(a) is int and 0<=c<=7 and c<=a<=7,"Campaign journal counters invalid")
-    require(a==c,"An earlier native apply may have changed the board. No automatic replay.")
+    require(a==c or (allow_pending and a==c+1),"An earlier native apply may have changed the board. No automatic replay.")
     require(len(state.get("turns",[]))==c,"Native turn receipts missing")
     verify_zip(base,source_for(run,0),SETUP_SHA)
     for i,receipt in enumerate(state["turns"],1):
@@ -208,8 +214,9 @@ def check_history(base,run,state):
     require(str(source)==state.get("checkpoint") and base.digest(source)==state.get("sha256"),"Campaign journal checkpoint differs")
     require(state.get("owner") in ("German","Soviet"),"Invalid Moscow owner")
     return c,source,state["sha256"]
-def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha):
+def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha,inject=False):
     folder.mkdir()
+    if inject: (folder/"test-pre-roll-interruption").touch(exist_ok=False)
     require(system.players()==[player.pid] and base.digest(source)==sha and base.digest(jar)==JAR_SHA,"Native attach integrity guard failed")
     system.check_command(player.pid,source)
     report=folder/"report.txt"
@@ -217,8 +224,14 @@ def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn
     args=[str(system.java),"--add-modules","jdk.attach","-cp",str(jar),"athena.campaign.FullTurnClient",
           str(player.pid),str(jar),str(report),str(source),str(dest),mode,"deterministic"]
     with (folder/"client.log").open("xb") as out:
-        r=subprocess.run(args,stdout=out,stderr=subprocess.STDOUT)
+        try:r=subprocess.run(args,stdout=out,stderr=subprocess.STDOUT,timeout=120)
+        except subprocess.TimeoutExpired as exc:raise InterruptedApply("Native client timed out") from exc
     text=report.read_text(errors="strict") if report.is_file() else ""
+    if mode=="apply" and r.returncode and not any(x.startswith("STOP:") for x in text.splitlines()):
+        if inject and "INJECTED INTERRUPTION: after verified native movement, before combat roll" in text:
+            evidence.say("FAULT TEST: native movement completed; simulated controller interruption before roll.")
+            raise InterruptedApply("Controlled mid-turn controller interruption")
+        if player.poll() is not None:raise InterruptedApply("Dedicated Player exited during native apply")
     if r.returncode or any(x.startswith("STOP:") for x in text.splitlines()):
         for line in [x for x in text.splitlines() if x.startswith(("ACTION START:","PHASE PASSED:","STOP:","PREFLIGHT","WEATHER PREFLIGHT"))][-12:]:
             evidence.say(recovery.redact(line)[:350])
@@ -239,7 +252,9 @@ def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,ph
         require(turn==1 and state["completed_stage"]==state["apply_started_stage"]==0 and
                 prior_source==str(source) and base.digest(source)==SETUP_SHA,
                 "Cannot retire a nonisolated campaign Player after gameplay")
-        oldplayer=system.adopt(prior)
+        system.check_command(prior,source)
+        system.owned_pid=prior
+        oldplayer=recovery.AttachedPlayer(prior,system)
         retire_owned(system,oldplayer,source)
         evidence.say("Retired only the blocked fresh setup Player; no gameplay had started.")
         record(path,state,player_pid=None,player_source=None)
@@ -290,6 +305,100 @@ def process_result(turn,text,sha,state):
     stats=receipt_line(text,marker(turn)+"; ",r"moves=\d+ reinforcements=\d+ combats=\d+ native rolls=\d+ loss actions=\d+ hex steps=\d+")
     return owner,captures,{"turn":turn,"sha256":sha,"board_sha256":board,"occupant":end,
         "owner":owner,"stats":stats,"reload_verified":False}
+class InterruptedApply(RuntimeError): pass
+
+def sha_file(base, path):
+    require(path.is_file() and not path.is_symlink(),"Missing/unsafe transaction file")
+    return base.digest(path)
+
+def intent_for(base,run,state,turn,player,stage,source,sha):
+    require(state["completed_stage"]==state["apply_started_stage"]==turn-1,"Invalid apply intent counters")
+    require(state.get("player_pid")==player.pid and state.get("player_source")==str(source) and state.get("player_profile")=="isolated","Apply owner not isolated")
+    return {"turn":turn,"source":str(source),"source_sha256":sha,"pid":player.pid,
+        "profile":str(run/"private-home"),"preflight_sha256":sha_file(base,stage/"dry-run/report.txt"),
+        "controller_sha256":base.digest(Path(__file__).resolve()),"native_sha256":JAR_SHA}
+
+def interrupted_decision(base,run,state):
+    c,source,sha=check_history(base,run,state,allow_pending=True);turn=c+1
+    require(c<7 and state["apply_started_stage"]==turn,"Invalid pending turn")
+    intent=state.get("apply_intent")
+    require(isinstance(intent,dict) and intent.get("turn")==turn and intent.get("source")==str(source) and intent.get("source_sha256")==sha
+        and intent.get("profile")==str(run/"private-home") and state.get("player_profile")=="isolated"
+        and intent.get("pid")==state.get("player_pid") and type(intent.get("pid")) is int and intent["pid"]>0 and state.get("player_source")==str(source)
+        and intent.get("controller_sha256")==base.digest(Path(__file__).resolve()) and intent.get("native_sha256")==JAR_SHA,
+        "Interrupted transaction ownership/version could not be proved")
+    stage=run/f"turn{turn:02d}";plan=state.get("rollback_plan")
+    if plan is not None:
+        require(isinstance(plan,dict) and plan.get("turn")==turn and re.fullmatch(stage.name+r"-interrupted-[0-9a-f]{16}",str(plan.get("archive",""))) is not None,"Unsafe rollback archive")
+        archive=run/plan["archive"]
+        require(stage.exists()!=archive.exists(),"Recovery archive/active stage ambiguous")
+        if archive.exists():stage=archive
+    require(stage.is_dir() and not stage.is_symlink() and not (stage/"dry-run").is_symlink()
+        and sha_file(base,stage/"dry-run/report.txt")==intent.get("preflight_sha256"),"Interrupted preflight evidence changed")
+    folder=stage/"apply";report=folder/"report.txt";dest=folder/targetname(turn)
+    require(not folder.is_symlink() and not report.is_symlink() and not dest.is_symlink(),"Unsafe interrupted apply path")
+    text=report.read_text(errors="strict") if report.is_file() else ""
+    lines=text.splitlines()
+    require(not any(x.startswith("STOP:") for x in lines),"Native rule check failed; preserved for inspection, not replayed")
+    if any(x.startswith(marker(turn)+"; ") for x in lines):
+        require(plan is None,"Completed save found after rollback was planned")
+        h=base.validated_checkpoint(dest,marker(turn))
+        process_result(turn,text,h,state)
+        return "salvage",turn,source,sha,stage,text,h
+    require(not dest.exists() and not any(x.startswith("SAVE PASSED:") for x in lines),
+        "Uncommitted save without complete native proof; preserved for inspection")
+    require(not any(x.startswith(("ACTION START: Resolve selected combat","NATIVE RESULT:","COMBAT PASSED:")) for x in lines),
+        "Interrupted combat may have rolled a die; preserve it, no automatic reroll")
+    require(not report.exists() or text.startswith("ATHENA CAMPAIGN apply "),"Unexpected interrupted native report")
+    return "rollback",turn,source,sha,stage,text,None
+
+def commit_turn(base,path,state,turn,source,sha,dest,text,newsha):
+    require(base.digest(source)==sha,"Input checkpoint changed")
+    owner,captures,result=process_result(turn,text,newsha,state)
+    result["mechanics"]=[x for x in text.splitlines() if x.startswith(("REINFORCE POOL PASSED:","SHOCK ARMY ENTRY VERIFIED:","MOSCOW REPLACEMENT EXCEPTION VERIFIED:"))]
+    state["turns"].append(result)
+    record(path,state,completed_stage=turn,checkpoint=str(dest),sha256=newsha,board_sha256=result["board_sha256"],
+           owner=owner,captures=captures,apply_intent=None,rollback_plan=None,last_event="native Turn "+str(turn)+" save verified")
+    return result
+
+def recover_interrupted(base,recovery,evidence,run,path,state):
+    decision,turn,source,sha,stage,text,newsha=interrupted_decision(base,run,state)
+    system=scoped_reload_system(base,recovery,evidence,source);system.environment()
+    pid=state["player_pid"]
+    if pid in system.all_players():
+        player=system.adopt(pid);retire_owned(system,player,source)
+    # Re-evaluate with the owned player stopped. Never replay a roll.
+    decision,turn,source,sha,stage,text,newsha=interrupted_decision(base,run,state)
+    if decision=="salvage":
+        dest=stage/"apply"/targetname(turn)
+        event={"turn":turn,"kind":"salvaged_complete_save","utc":now()}
+        state["recovery_events"]=state.get("recovery_events",[])+[event]
+        commit_turn(base,path,state,turn,source,sha,dest,text,newsha)
+        record(path,state,player_pid=None,player_source=None)
+        evidence.say("RECOVERY PASSED: adopted completed Turn "+str(turn)+" save; no actions or dice replayed. Native reload required next.")
+        return
+    plan=state.get("rollback_plan");counts=state.get("rollback_counts",{})
+    require(isinstance(counts,dict),"Invalid retry journal")
+    if plan is None:
+        require(type(counts.get(str(turn),0)) is int and counts.get(str(turn),0)==0,"One automatic rollback per turn; limit reached")
+        plan={"turn":turn,"archive":stage.name+"-interrupted-"+secrets.token_hex(8)}
+        record(path,state,rollback_plan=plan,last_event="verified interrupted pre-roll rollback planned")
+    archive=run/plan["archive"]
+    if stage!=archive:
+        require(not archive.exists(),"Recovery archive already exists")
+        stage.rename(archive)
+        fd=os.open(run,os.O_RDONLY)
+        try:
+            try:os.fsync(fd)
+            except OSError as e:
+                if e.errno not in (errno.EINVAL,errno.ENOTSUP):raise
+        finally:os.close(fd)
+    counts=dict(counts);counts[str(turn)]=counts.get(str(turn),0)+1
+    record(path,state,apply_started_stage=turn-1,apply_intent=None,rollback_plan=None,player_pid=None,player_source=None,
+        rollback_counts=counts,recovery_events=state.get("recovery_events",[])+[{"turn":turn,"kind":"rolled_back_before_combat_roll","archive":archive.name,"utc":now()}],
+        last_event="interrupted pre-roll transaction preserved; checkpoint ready")
+    evidence.say("RECOVERY PASSED: Turn "+str(turn)+" incomplete pre-roll attempt archived; restarting verified checkpoint.")
+
 def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     tests=evidence.tests
     old=verify_old_game(base,tests)
@@ -323,6 +432,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
            last_invocation_new=bool(new_game),last_invocation_utc=now())
     evidence.say("CAMPAIGN RUN: "+run.name+"; new="+str(new_game)+"; attempt="+str(attempts+1)+"; prior verified campaigns="+str(len(archives)))
     try:
+        if state["apply_started_stage"]>state["completed_stage"]:
+            recover_interrupted(base,recovery,evidence,run,path,state)
         c,source,sha=check_history(base,run,state)
         require(state.get("status")!="passed","Completed campaigns are immutable; select a new campaign")
         # A prior controller could stop after a save, before retiring its exact
@@ -334,7 +445,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             if prior in oldsystem.all_players():
                 oldplayer=oldsystem.adopt(prior);retire_owned(oldsystem,oldplayer,oldsource)
             record(path,state,player_pid=None,player_source=None,last_event="previous saved Player retired")
-        for turn in range(c+1,8):
+        while state["completed_stage"]<7:
+            turn=state["completed_stage"]+1
             source=source_for(run,turn-1);sha=state["sha256"]
             record(path,state,stage=turn,status="running",last_event="native Turn "+str(turn)+" preflight")
             system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,START_PHASE)
@@ -347,14 +459,22 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 stage.rename(run/(stage.name+"-preflight-"+next(tempfile._get_candidate_names())))
             stage.mkdir()
             native_call(base,recovery,evidence,system,player,jar,source,stage/"dry-run","dry-run",turn,sha)
-            record(path,state,apply_started_stage=turn,last_event="native Turn "+str(turn)+" apply started")
-            dest,text=native_call(base,recovery,evidence,system,player,jar,source,stage/"apply","apply",turn,sha)
+            intent=intent_for(base,run,state,turn,player,stage,source,sha)
+            record(path,state,apply_started_stage=turn,apply_intent=intent,last_event="native Turn "+str(turn)+" apply started")
+            # One-time controlled fault tests only in newly allocated 004.
+            fault_run=run.name==campaign_name(4)
+            inject=fault_run and turn==1 and not state.get("rollback_counts",{}).get("1")
+            try:
+                dest,text=native_call(base,recovery,evidence,system,player,jar,source,stage/"apply","apply",turn,sha,inject=inject)
+                if fault_run and turn==2:
+                    evidence.say("FAULT TEST: interrupted journal commit after complete native Turn 2 save.")
+                    raise InterruptedApply("Controlled interruption after native complete save")
+            except InterruptedApply:
+                recover_interrupted(base,recovery,evidence,run,path,state)
+                continue
             newsha=base.validated_checkpoint(dest,marker(turn))
-            require(base.digest(source)==sha,"Input checkpoint changed")
-            owner,captures,result=process_result(turn,text,newsha,state)
-            state["turns"].append(result)
-            record(path,state,completed_stage=turn,checkpoint=str(dest),sha256=newsha,board_sha256=result["board_sha256"],
-                   owner=owner,captures=captures,last_event="native Turn "+str(turn)+" save verified")
+            result=commit_turn(base,path,state,turn,source,sha,dest,text,newsha)
+            owner=state["owner"]
             evidence.say("TURN "+str(turn)+" SAVED: "+result["stats"]+"; Moscow owner="+owner)
             retire_owned(system,player,source)
             record(path,state,player_pid=None,player_source=None,last_event="native saved Player retired")
@@ -375,6 +495,9 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             if line.startswith(("MOSCOW RELOAD","CAMPAIGN RELOAD")):evidence.say(line)
         evidence.say("AUTONOMOUS CAMPAIGN VERIFIED: 7/7 turns, winner="+state["owner"]+"; Moscow captures="+str(state["captures"]))
         evidence.say("REPEATABILITY RECEIPT: "+run.name+"; fresh_first_invocation="+str(state["first_invocation_fresh"])+"; attempts="+str(state["attempt_count"])+"; elapsed_seconds="+str(state["elapsed_seconds"])+"; prior_campaigns_verified_unchanged="+str(len(archives))+"; controller_sha256="+controller_sha+"; native_controller_sha256="+JAR_SHA)
+        for row in state["turns"]:
+            for line in row.get("mechanics",[]): evidence.say("TURN "+str(row["turn"])+" "+line)
+        evidence.say("RECOVERY RECEIPT: "+json.dumps(state.get("recovery_events",[]),sort_keys=True))
         evidence.say("FINAL GAME: "+str(source)+" SHA-256 "+sha+"; original game preserved; no prior turn replayed.")
         return 0
     except BaseException as exc:

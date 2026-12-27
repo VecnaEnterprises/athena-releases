@@ -1,23 +1,17 @@
 {
-  "release": "battle-for-moscow-autonomous-009",
+  "release": "battle-for-moscow-fresh-profile-010",
   "files": [
     {
       "path": "Remote/athena_recovery.py",
-      "before": "510da992e52237aacc454b9eb5b9a72080f4bf4da43f84c6799eee873b34e140",
-      "sha256": "895def5d74a4e1acaa592111b52f5f9fb71d1352c5f7adfa1df4f40979d198d8",
+      "before": "895def5d74a4e1acaa592111b52f5f9fb71d1352c5f7adfa1df4f40979d198d8",
+      "sha256": "70fe81b4c04443b17791085aafad0fb5b021efb0caa05a5107f90b94dbfded28",
       "encoding": "raw"
     },
     {
       "path": "Remote/athena_play.py",
-      "before": "9de4d6164789f62680edc0a5a5581351c9611e130997e5ef070dec50bd001032",
-      "sha256": "604a6f81e1aeaaba078041daf235c26635b5061b01096a75a60bdd4a3f55f6db",
+      "before": "604a6f81e1aeaaba078041daf235c26635b5061b01096a75a60bdd4a3f55f6db",
+      "sha256": "18df4140225630ef2fe37a841ab10f3a2645e9a2eae78dac0c6adb97067d6287",
       "encoding": "raw"
-    },
-    {
-      "path": "Remote/AthenaNextTurn.jar",
-      "before": "40e08399530b7d718211d29560c6ef398a6631cdf149af1299a5de2023251cfc",
-      "sha256": "8a90c37a507dca9e348cf7651ce0276ce338a549ba62c73aa15a04a9ab03d3e6",
-      "encoding": "base64"
     }
   ]
 }

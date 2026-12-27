@@ -11,7 +11,7 @@ SOURCE = "Athena_Turn03_Start.vsav"
 TARGET = "Athena_Turn04_Start.vsav"
 SOURCE_SHA = "d8ec868c23f6a002b925fbae7d3b040331ae1162cad614aed45e6bd6b76890f9"
 MODULE_SHA = "8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
-JAR_SHA = "821f9d22d231e625438bc8e8e3671e8d117b552d8cab0a1306638ac32772dea0"
+JAR_SHA = "72323fd301f44b20466a82070bd5561fc04cd6ec7d930cce65feb21653fda2e2"
 PREFIX = "Athena_Live_Run_Turn3_"
 PHASE = "German reinforcements"
 SUCCESS = "FULL TURN PASSED: Turn 3 -> Turn 4"
@@ -94,6 +94,79 @@ def invoke(base,recovery,evidence,system,player,jar,source,folder,mode):
         require(not any(x.startswith("ACTION START:") for x in text.splitlines()),"Unexpected action during dry-run")
     return dest
 
+def scoped_reload_system(base,recovery,evidence,dest):
+    """Only track the new checkpoint Player. Never terminate/attach to other games."""
+    RecoverySystem,_=recovery.create_classes(base,evidence,dest,None)
+    class ScopedSystem(RecoverySystem):
+        def __init__(self):
+            super().__init__()
+            self.owned_pid=None
+        def all_players(self):
+            return super().players()
+        def players(self):
+            if self.owned_pid is None: return []
+            return [pid for pid in self.all_players() if pid==self.owned_pid]
+        def launch(self,module,current,logfile):
+            require(self.owned_pid is None,"A managed reload Player is already recorded")
+            proc=super().launch(module,current,logfile)
+            self.owned_pid=proc.pid
+            return proc
+        def adopt(self,pid):
+            require(self.owned_pid is None and pid in self.all_players(),"Recorded reload Player not available")
+            self.check_command(pid,dest)
+            self.owned_pid=pid
+            return recovery.AttachedPlayer(pid,self)
+    return ScopedSystem()
+
+def reload_saved(args,evidence,base,recovery,source,path,state,dest,newsha):
+    """Finish verification of an already saved turn. Cannot replay gameplay."""
+    module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
+    require(module.is_file() and not module.is_symlink() and base.digest(module)==MODULE_SHA,
+            "Installed module differs from the rules-verified module")
+    require(state.get("source_sha256")==SOURCE_SHA and Path(state.get("source","")).resolve()==source.resolve(),
+            "Turn 4 save journal source differs")
+    require(base.validated_checkpoint(dest,SUCCESS)==newsha and base.digest(source)==SOURCE_SHA,
+            "Checkpoint hash changed before reload")
+    require(state.get("last_event") in ("native Turn 4 save verified","reloading Turn 4 save"),
+            "Unexpected saved journal state; no replay")
+    system=scoped_reload_system(base,recovery,evidence,dest);system.environment()
+    prior=state.get("player_pid")
+    require(type(prior) is int and prior>1,"Invalid previous managed Player ID")
+    others=system.all_players()
+    if prior in others:
+        require(state.get("last_event")=="reloading Turn 4 save",
+                "Previous source Player remains present; will not terminate it or replay")
+        player=system.adopt(prior)
+        others=[x for x in others if x!=prior]
+    else:
+        require(not args.inspect_only and args.approved_remote_resume,
+                "Reload needs an approved remote resume; inspection does not launch")
+        player=None
+    if others:
+        evidence.say("Preserving unrelated or unmanaged VASSAL Player(s): "+", ".join(map(str,others)))
+    folder=Path(tempfile.mkdtemp(prefix="reload_turn4_",dir=path.parent))
+    probes=folder/"readiness";probes.mkdir()
+    try:
+        if player is None:
+            player=system.launch(module,dest,folder/"player.log")
+            record(path,state,status="running",player_pid=player.pid,last_event="reloading Turn 4 save")
+        else:
+            evidence.say("Adopting recorded Turn 4 reload Player "+str(player.pid))
+            record(path,state,status="running",last_event="reloading Turn 4 save")
+        system.wait_ready(player,dest,"4",PHASE,newsha,probes)
+        system.check_command(player.pid,dest)
+        require(base.validated_checkpoint(dest,SUCCESS)==newsha and base.digest(source)==SOURCE_SHA,
+                "Checkpoint changed during reload")
+        state.pop("error",None)
+        record(path,state,status="passed",last_event="native Turn 4 reload verified")
+        evidence.record(status="verified_turn4",checkpoint=str(dest),checkpoint_sha256=newsha,proof=str(path))
+        evidence.say("TURN 3 VERIFIED: native Turn 4 checkpoint reloaded: "+str(dest)+" SHA-256 "+newsha)
+        evidence.say("No prior turn was replayed; no unrelated Player was changed.")
+        return 0
+    except BaseException as e:
+        record(path,state,status="stopped",error=str(e) or type(e).__name__)
+        raise
+
 def execute(args,evidence,base,recovery,source,sha,proof):
     tests=evidence.tests
     require(source.name==SOURCE and source.is_file() and not source.is_symlink() and tests.resolve() in source.resolve().parents,
@@ -107,7 +180,7 @@ def execute(args,evidence,base,recovery,source,sha,proof):
             evidence.record(status="verified_turn4",checkpoint=str(dest),checkpoint_sha256=newsha)
             return 0
         evidence.say("TURN 3 SAVED: "+str(dest)+" SHA-256 "+newsha)
-        raise RuntimeError("Turn 4 save verified, but native reload did not finish. No replay. Inspect the existing Player.")
+        return reload_saved(args,evidence,base,recovery,source,path,state,dest,newsha)
     require(bool(proof),"Previous native Turn 3 reload receipt required")
     module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
     require(module.is_file() and not module.is_symlink() and base.digest(module)==MODULE_SHA,"Installed module differs from the rules-verified module")
@@ -156,17 +229,14 @@ def execute(args,evidence,base,recovery,source,sha,proof):
         require(base.digest(source)==SOURCE_SHA,"Source changed during apply")
         record(path,state,completed_stage=3,checkpoint=str(dest),sha256=newsha,last_event="native Turn 4 save verified")
         evidence.say("TURN 3 COMPLETED: native Turn 4 save SHA-256 "+newsha)
-        system.retire(player)
-        final=run/"reload_final";final.mkdir()
-        probes=final/"readiness";probes.mkdir()
-        player=system.launch(module,dest,final/"player.log")
-        record(path,state,player_pid=player.pid,last_event="reloading Turn 4 save")
-        system.wait_ready(player,dest,"4",PHASE,newsha,probes)
-        require(base.validated_checkpoint(dest,SUCCESS)==newsha and base.digest(source)==SOURCE_SHA,"Checkpoint changed during reload")
-        record(path,state,status="passed",last_event="native Turn 4 reload verified")
-        evidence.record(status="verified_turn4",checkpoint=str(dest),checkpoint_sha256=newsha,proof=str(path))
-        evidence.say("TURN 3 VERIFIED: native Turn 4 checkpoint reloaded: "+str(dest))
-        return 0
+        try:
+            system.retire(player)
+        except Exception as e:
+            # The legacy retire method reports unrelated Players after it
+            # safely stops the owned source process. Don't close those games.
+            require(str(e)=="A VASSAL Player remains open; stop before loading another checkpoint"
+                and player.pid not in system.players(),"Managed Player retirement did not verify")
+        return reload_saved(args,evidence,base,recovery,source,path,state,dest,newsha)
     except BaseException as e:
         record(path,state,status="stopped",error=str(e) or type(e).__name__)
         evidence.say("TURN 3 JOURNAL: "+str(path)+"; apply_started="+str(state["apply_started_stage"])+" completed="+str(state["completed_stage"]))

@@ -1,22 +1,22 @@
 {
-  "release": "battle-for-moscow-turn5-native-005",
+  "release": "battle-for-moscow-turn6-native-006",
   "files": [
     {
       "path": "Remote/athena_recovery.py",
-      "before": "973aa5b82c5e7a1d19efacf9c78432b190c66df12bcca33329903bba34d26f10",
-      "sha256": "ece9581bec724f9bd92b74daf8a8a2b7fd224737b8bbbc20087f7a9ff55ccf71",
+      "before": "ece9581bec724f9bd92b74daf8a8a2b7fd224737b8bbbc20087f7a9ff55ccf71",
+      "sha256": "6fb7ca33c0ebd79b1279f17fe18d7ab3fedfbd7aa5b29860a4b56dc627a873a2",
       "encoding": "raw"
     },
     {
       "path": "Remote/athena_play.py",
-      "before": "9283c7d9aadd8dd84647d3c97a0ccd89db762d6ad548d64b2c8cd2233e70f711",
-      "sha256": "97cbb420e2f48531df67fe54be3a3456417ef9fc545fac339c37e90d56a555e7",
+      "before": "97cbb420e2f48531df67fe54be3a3456417ef9fc545fac339c37e90d56a555e7",
+      "sha256": "73a2b0d2bdc0b80c504077d57f825330e51a08f268ccdfb9cdec2e7e0f1ba26f",
       "encoding": "raw"
     },
     {
       "path": "Remote/AthenaNextTurn.jar",
-      "before": "8c00a9b15f8a6de5e6926e0dd94a4956e2f85259b197148c0936ac60980fe23c",
-      "sha256": "9a75f8426a06dc7cc8f6c48a55a2fa30c4621088cd5cd1ae97a397fe320c674d",
+      "before": "9a75f8426a06dc7cc8f6c48a55a2fa30c4621088cd5cd1ae97a397fe320c674d",
+      "sha256": "d6e17f5a247f7b898c5632df8dee843210c1d04cbc384b0f383f7b91f1db6198",
       "encoding": "base64"
     }
   ]

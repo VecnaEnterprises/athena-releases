@@ -130,6 +130,8 @@ def reload_saved(args,evidence,base,recovery,source,path,state,dest,newsha):
     require(state.get("last_event") in ("native Turn 4 save verified","reloading Turn 4 save"),
             "Unexpected saved journal state; no replay")
     system=scoped_reload_system(base,recovery,evidence,dest);system.environment()
+    # Approved checkpoint reload only. Athena Inspect remains read-only.
+    system.auto_session_log_prompt=bool(args.approved_remote_resume and not args.inspect_only)
     prior=state.get("player_pid")
     require(type(prior) is int and prior>1,"Invalid previous managed Player ID")
     others=system.all_players()

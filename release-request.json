@@ -1,17 +1,17 @@
 {
-  "release": "battle-for-moscow-repeatable-013",
+  "release": "battle-for-moscow-reliability-014",
   "files": [
     {
-      "path": "Remote/athena_recovery.py",
-      "before": "5e9fa70fc959d12079d11664f7c1dc69f15e048156b424bf85d7482d06f22f00",
-      "sha256": "311eef38c53e15211fa644f487282a208ab47125837d96e8d0d6f7386adf484c",
+      "path": "Remote/athena_play.py",
+      "before": "4d53c71263a00293b2cee8bc88276c65d3dc581d74db52c4cfc3793853e616a4",
+      "sha256": "f04ecef9eb0e1584c1664bd6273dd2f304e4d4e2b99efdc355a27608c85488e3",
       "encoding": "raw"
     },
     {
-      "path": "Remote/athena_play.py",
-      "before": "18df4140225630ef2fe37a841ab10f3a2645e9a2eae78dac0c6adb97067d6287",
-      "sha256": "4d53c71263a00293b2cee8bc88276c65d3dc581d74db52c4cfc3793853e616a4",
-      "encoding": "raw"
+      "path": "Remote/AthenaNextTurn.jar",
+      "before": "8a90c37a507dca9e348cf7651ce0276ce338a549ba62c73aa15a04a9ab03d3e6",
+      "sha256": "97057144a38bc7e636fa930c3049155254b0ff0b5093696e6c75fcdce54e3078",
+      "encoding": "base64"
     }
   ]
 }

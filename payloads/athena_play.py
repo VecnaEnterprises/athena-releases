@@ -1,53 +1,18 @@
 #!/usr/bin/env python3
-"""Authorized single-turn native continuation for the verified Battle for Moscow game."""
-import errno
-import json
-import os
-import re
+"""One-command offline campaign against the installed native VASSAL module."""
+import errno, hashlib, json, os, re, subprocess, tempfile, zipfile
 from pathlib import Path
-import subprocess
-import tempfile
 
-SOURCE = "Athena_Turn07_Start.vsav"
-TARGET = "Athena_Final_Game.vsav"
-SOURCE_SHA = "91ba494b71dbde5064e082c996155996ec7f66925645ef28381a191cc960e247"
-MODULE_SHA = "8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
-JAR_SHA = "40e08399530b7d718211d29560c6ef398a6631cdf149af1299a5de2023251cfc"
-PREFIX = "Athena_Live_Run_Turn7_"
-PHASE = "German reinforcements"
-SUCCESS = "FULL TURN PASSED: Turn 7 -> GAME COMPLETE"
+MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
+SETUP_SHA="f7514ac648ddd52b81eaa69abf1ef41a88788752db0bb89255214057ce855a86"
+PRIOR_FINAL_SHA="f6ea4ecdea782b94d8b09093af9dbba2107fe1b01598c76ad5eb696b02430c7d"
+JAR_SHA="8a90c37a507dca9e348cf7651ce0276ce338a549ba62c73aa15a04a9ab03d3e6"
+CAMPAIGN="BattleForMoscow_Autonomous_001"
+FINAL="Athena_Campaign_Final.vsav"
+START_PHASE="German reinforcements"
 
 def require(condition,message):
     if not condition: raise RuntimeError(message)
-
-def histories(tests, base, recovery):
-    """Never replay an attempted apply, even if its process stopped unexpectedly."""
-    rows=[]
-    for path in sorted(tests.glob(PREFIX+"*/journal.json")):
-        require(not path.is_symlink() and tests.resolve() in path.resolve().parents,"Unsafe Turn 7 journal")
-        j=recovery.read_json(path)
-        a,c=j.get("apply_started_stage",0),j.get("completed_stage",0)
-        require(type(a) is int and a in (0,7) and type(c) is int and c in (0,7),
-                "Invalid Turn 7 journal counters")
-        require(a>=c,"Turn 7 journal inconsistent")
-        require(a==c,"An earlier Turn 7 apply started but did not verify its save. No automatic replay.")
-        rows.append((path,j))
-    candidates=list(tests.rglob(TARGET))
-    require(len(candidates)<=1,"Multiple final game checkpoints; no automatic replay")
-    completed=[(p,j) for p,j in rows if j.get("completed_stage")==7]
-    require(len(completed)<=1,"Multiple completed Turn 7 journals")
-    if completed:
-        path,j=completed[0]
-        require(len(candidates)==1,"Completed Turn 7 checkpoint is missing")
-        require(not candidates[0].is_symlink() and candidates[0].is_file(),"Unsafe final game checkpoint")
-        dest=candidates[0].resolve()
-        require(dest==Path(j.get("checkpoint","")).resolve() and dest==path.parent.resolve()/"apply"/TARGET,
-                "final game journal disagrees with checkpoint")
-        sha=base.validated_checkpoint(dest,SUCCESS)
-        require(sha==j.get("sha256"),"final game saved hash disagrees with journal")
-        return path,j,dest,sha
-    require(not candidates,"Unjournaled final game checkpoint exists; inspect before any replay")
-    return None
 
 def record(path,state,**updates):
     state.update(updates)
@@ -61,41 +26,6 @@ def record(path,state,**updates):
         except OSError as e:
             if e.errno not in (errno.EINVAL,errno.ENOTSUP): raise
     finally: os.close(fd)
-
-def evidence_lines(path):
-    if not path.is_file() or path.is_symlink(): return []
-    markers=("NORMAL PREFLIGHT PASSED","MOVEMENT VERIFIED","PREFLIGHT CANDIDATE","FULL TURN PREFLIGHT PASSED","ACTION START:",
-        "RELOCATION PASSED","REINFORCE PASSED","NATIVE RESULT","COMBAT PASSED","PHASE PASSED:",
-        "OPTIONAL PASS","MOSCOW START","MOSCOW SAVED","FINAL SAVED","SAVE PROMPT DISABLED","FINAL PHASE VERIFIED","SAVE PASSED","FULL TURN PASSED","STOP:")
-    return [line for line in path.read_text(errors="replace").splitlines() if line.startswith(markers)]
-
-def invoke(base,recovery,evidence,system,player,jar,source,folder,mode):
-    folder.mkdir()
-    report=folder/"report.txt"
-    dest=folder/TARGET
-    require(system.players()==[player.pid],"Player changed before native controller invocation")
-    system.check_command(player.pid,source)
-    require(base.digest(jar)==JAR_SHA,"Native Turn 7 controller integrity failed")
-    args=[str(system.java),"--add-modules","jdk.attach","-cp",str(jar),
-        "athena.turn7native.FullTurnClient",str(player.pid),str(jar),str(report),
-        str(source),str(dest),mode,"deterministic"]
-    with (folder/"client.log").open("xb") as out:
-        r=subprocess.run(args,stdout=out,stderr=subprocess.STDOUT)
-    for line in evidence_lines(report)[-22:]: evidence.say(recovery.redact(line)[:350])
-    if r.returncode:
-        evidence.say("CLIENT FAILURE: "+recovery.tail(folder/"client.log")[-1000:])
-        raise RuntimeError("Native "+mode+" did not verify. No automatic retry.")
-    text=report.read_text()
-    marker="FULL TURN PREFLIGHT PASSED" if mode=="dry-run" else SUCCESS
-    require(any(x.startswith(marker) for x in text.splitlines()) and not any(x.startswith("STOP:") for x in text.splitlines()),
-        "Native "+mode+" receipt not verified")
-    if mode=="apply":
-        require("FINAL PHASE VERIFIED:" in text and "SAVE PROMPT DISABLED:" in text,"Required terminal-phase or automatic-save evidence missing")
-    if mode=="dry-run":
-        require(not dest.exists(),"Dry run unexpectedly wrote a checkpoint")
-        require("NORMAL PREFLIGHT PASSED:" in text,"Normal-weather validation missing")
-        require(not any(x.startswith("ACTION START:") for x in text.splitlines()),"Unexpected action during dry-run")
-    return dest
 
 def receipt_line(text, prefix, pattern):
     matches=[line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)]
@@ -124,65 +54,6 @@ def capture_events(text):
     require(not retreat_city and not pending_city,"Unverified Moscow movement in native report")
     return events
 
-def history_audit(tests,base,source):
-    owner="Soviet";events=[];stats=[]
-    for turn in range(1,7):
-        paths=list(tests.rglob(f"Athena_Turn{turn+1:02d}_Start.vsav"))
-        require(len(paths)==1 and paths[0].is_file() and not paths[0].is_symlink()
-                and tests.resolve() in paths[0].resolve().parents,
-                "Missing unique verified checkpoint for final history: Turn "+str(turn))
-        path=paths[0]
-        marker="TURN RUN PASSED" if turn==1 else "FULL TURN PASSED"
-        require(base.validated_checkpoint(path,marker)==base.digest(path),"Invalid historical checkpoint")
-        if turn==1:
-            require(base.digest(path)=="7fc9db11d44250dd8e633645dbedf42260b2ea50a5465fe38f6125fcdfae50e5",
-                    "Initial prepared Turn 2 checkpoint differs")
-        if turn==6:require(path.resolve()==source.resolve() and base.digest(path)==SOURCE_SHA,"Final source differs from history")
-        report=path.parent/"report.txt"
-        require(report.is_file() and not report.is_symlink() and report.stat().st_size<=4*1024*1024,"Unsafe historical native report")
-        text=report.read_text(errors="strict")
-        for side in capture_events(text):
-            owner=side;events.append({"turn":turn,"side":side})
-        lines=[x for x in text.splitlines() if x.startswith(marker)]
-        require(len(lines)==1,"Ambiguous historical completion receipt")
-        stats.append("Turn "+str(turn)+": "+lines[0][:250])
-    return {"owner":owner,"captures":events,"recaps":stats,
-            "initial_owner_basis":"Scenario begins under Soviet control; authenticated automated history starts at prepared Turn 1 combat checkpoint."}
-
-def final_result(text,history):
-    start=receipt_line(text,"MOSCOW START OCCUPANT: ",r"German|Soviet|none")
-    end=receipt_line(text,"MOSCOW SAVED OCCUPANT: ",r"German|Soviet|none")
-    board_sha=receipt_line(text,"FINAL SAVED BOARD SHA-256: ",r"[0-9a-f]{64}")
-    owner=start if start!="none" else history["owner"]
-    events=capture_events(text)
-    if events:owner=events[-1]
-    if end!="none":owner=end
-    basis="final native occupant" if end!="none" else ("Turn 7 last verified occupation" if events or start!="none" else "last recorded historical occupation / scenario starting control")
-    require(owner in ("German","Soviet"),"Winner cannot be established")
-    return {"winner":owner,"basis":basis,"start":start,"occupant":end,"board_sha256":board_sha,
-            "capture_events_turn7":events,"prior_capture_events":history["captures"]}
-
-def verify_final_reload(base,recovery,evidence,system,player,jar,dest,newsha,folder,outcome):
-    require(base.digest(jar)==JAR_SHA and base.digest(dest)==newsha,"Final reload integrity guard failed")
-    require(system.players()==[player.pid],"Final reload Player changed")
-    system.check_command(player.pid,dest)
-    folder.mkdir()
-    report=folder/"report.txt"
-    args=[str(system.java),"--add-modules","jdk.attach","-cp",str(jar),
-          "athena.turn7native.FullTurnClient",str(player.pid),str(jar),str(report),str(dest),str(folder/TARGET),"verify-final","deterministic"]
-    with (folder/"client.log").open("xb") as out:
-        r=subprocess.run(args,stdout=out,stderr=subprocess.STDOUT)
-    text=report.read_text()
-    for line in text.splitlines():
-        if line.startswith(("MOSCOW RELOAD","FINAL RELOAD","STOP:")):evidence.say(recovery.redact(line)[:350])
-    require(r.returncode==0 and "FINAL RELOAD PASSED:" in text and not any(x.startswith("STOP:") for x in text.splitlines()),
-            "Independent final native reload did not verify")
-    require(receipt_line(text,"FINAL RELOAD BOARD SHA-256: ",r"[0-9a-f]{64}")==outcome["board_sha256"],
-            "Reloaded military-unit state differs from final saved board")
-    require(receipt_line(text,"MOSCOW RELOAD OCCUPANT: ",r"German|Soviet|none")==outcome["occupant"],
-            "Moscow occupant changed after reload")
-    require(not (folder/TARGET).exists(),"Read-only verification unexpectedly wrote a save")
-
 def scoped_reload_system(base,recovery,evidence,dest):
     """Only track the new checkpoint Player. Never terminate/attach to other games."""
     RecoverySystem,_=recovery.create_classes(base,evidence,dest,None)
@@ -207,180 +78,200 @@ def scoped_reload_system(base,recovery,evidence,dest):
             return recovery.AttachedPlayer(pid,self)
     return ScopedSystem()
 
-def reload_saved(args,evidence,base,recovery,source,path,state,dest,newsha):
-    """Finish verification of an already saved turn. Cannot replay gameplay."""
+def marker(turn):
+    return "FULL TURN PASSED: Turn "+str(turn)+" -> "+("GAME COMPLETE" if turn==7 else "Turn "+str(turn+1))
+def startname(turn):return f"Athena_Turn{turn:02d}_Start.vsav"
+def targetname(turn):return FINAL if turn==7 else startname(turn+1)
+def source_for(run,completed):
+    return run/"setup"/startname(1) if completed==0 else run/f"turn{completed:02d}"/"apply"/targetname(completed)
+def verify_zip(base,path,sha):
+    require(path.is_file() and not path.is_symlink(),"Missing or unsafe checkpoint")
+    require(base.save_check(path,sha)==sha,"Checkpoint integrity failed")
+def verify_old_game(base,tests):
+    old=tests/"Athena_Live_Run_Turn7_q84leq9r"
+    final=old/"apply"/"Athena_Final_Game.vsav"
+    proof=old/"journal.json"
+    require(final.is_file() and not final.is_symlink() and proof.is_file() and not proof.is_symlink(),"Previous completed game must remain intact")
+    j=json.loads(proof.read_text())
+    require(j.get("status")=="passed" and j.get("completed_stage")==7 and j.get("last_event")=="native final game reload verified","Previous final game not verified")
+    require(base.validated_checkpoint(final,marker(7))==PRIOR_FINAL_SHA and j.get("sha256")==PRIOR_FINAL_SHA,"Previous final game hash changed")
+    return final
+def create_new(base,module,run):
+    require(not run.exists(),"Campaign directory already exists")
+    run.mkdir(mode=0o700)
+    setup=run/"setup";setup.mkdir()
+    source=setup/startname(1)
+    with zipfile.ZipFile(module) as z:
+        info=z.getinfo("Example.vsav")
+        require(info.file_size<=1024*1024,"Invalid historical scenario size")
+        content=z.read(info)
+    require(hashlib.sha256(content).hexdigest()==SETUP_SHA,"Historical setup does not match verified module")
+    with source.open("xb") as f:f.write(content);f.flush();os.fsync(f.fileno())
+    verify_zip(base,source,SETUP_SHA)
+    path=run/"journal.json"
+    state={"status":"running","completed_stage":0,"apply_started_stage":0,"checkpoint":str(source),
+           "sha256":SETUP_SHA,"board_sha256":None,"owner":"Soviet","captures":[],"turns":[],"player_pid":None,
+           "player_source":None,"last_event":"fresh embedded historical setup verified"}
+    record(path,state)
+    return path,state
+def check_history(base,run,state):
+    c=state.get("completed_stage");a=state.get("apply_started_stage")
+    require(type(c) is int and type(a) is int and 0<=c<=7 and c<=a<=7,"Campaign journal counters invalid")
+    require(a==c,"An earlier native apply may have changed the board. No automatic replay.")
+    require(len(state.get("turns",[]))==c,"Native turn receipts missing")
+    verify_zip(base,source_for(run,0),SETUP_SHA)
+    for i,receipt in enumerate(state["turns"],1):
+        dest=source_for(run,i)
+        require(receipt.get("turn")==i and receipt.get("sha256")==base.validated_checkpoint(dest,marker(i)),"Campaign historical save differs")
+        report=(dest.parent/"report.txt").read_text()
+        require(receipt["board_sha256"]==receipt_line(report,"CAMPAIGN SAVED BOARD SHA-256: ",r"[0-9a-f]{64}"),"Native history board receipt differs")
+        if i<c:require(receipt.get("reload_verified") is True,"Earlier native checkpoint reload missing")
+    source=source_for(run,c)
+    require(str(source)==state.get("checkpoint") and base.digest(source)==state.get("sha256"),"Campaign journal checkpoint differs")
+    require(state.get("owner") in ("German","Soviet"),"Invalid Moscow owner")
+    return c,source,state["sha256"]
+def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha):
+    folder.mkdir()
+    require(system.players()==[player.pid] and base.digest(source)==sha and base.digest(jar)==JAR_SHA,"Native attach integrity guard failed")
+    system.check_command(player.pid,source)
+    report=folder/"report.txt"
+    dest=folder/(targetname(turn) if mode!="verify-final" else "Verification_Only.vsav")
+    args=[str(system.java),"--add-modules","jdk.attach","-cp",str(jar),"athena.campaign.FullTurnClient",
+          str(player.pid),str(jar),str(report),str(source),str(dest),mode,"deterministic"]
+    with (folder/"client.log").open("xb") as out:
+        r=subprocess.run(args,stdout=out,stderr=subprocess.STDOUT)
+    text=report.read_text(errors="strict") if report.is_file() else ""
+    if r.returncode or any(x.startswith("STOP:") for x in text.splitlines()):
+        for line in [x for x in text.splitlines() if x.startswith(("ACTION START:","PHASE PASSED:","STOP:","PREFLIGHT","WEATHER PREFLIGHT"))][-12:]:
+            evidence.say(recovery.redact(line)[:350])
+        evidence.say("Native controller failure: "+recovery.tail(folder/"client.log")[-600:])
+        raise RuntimeError("Native "+mode+" failed; preserve board, no replay")
+    expected={"dry-run":"FULL TURN PREFLIGHT PASSED:","apply":marker(turn),"verify-final":"CAMPAIGN RELOAD PASSED:"}[mode]
+    require(any(x.startswith(expected) for x in text.splitlines()),"Native receipt missing")
+    if mode!="apply":require(not dest.exists() and not any(x.startswith("ACTION START:") for x in text.splitlines()),"Read-only operation changed board")
+    return dest,text
+def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,phase):
     module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
-    require(module.is_file() and not module.is_symlink() and base.digest(module)==MODULE_SHA,
-            "Installed module differs from the rules-verified module")
-    require(state.get("source_sha256")==SOURCE_SHA and Path(state.get("source","")).resolve()==source.resolve(),
-            "final game save journal source differs")
-    require(base.validated_checkpoint(dest,SUCCESS)==newsha and base.digest(source)==SOURCE_SHA,
-            "Checkpoint hash changed before reload")
-    require(state.get("last_event") in ("native final game save verified","reloading final game save"),
-            "Unexpected saved journal state; no replay")
-    system=scoped_reload_system(base,recovery,evidence,dest);system.environment()
-    # Approved checkpoint reload only. Athena Inspect remains read-only.
-    system.auto_session_log_prompt=bool(args.approved_remote_resume and not args.inspect_only)
-    prior=state.get("player_pid")
-    require(type(prior) is int and prior>1,"Invalid previous managed Player ID")
-    others=system.all_players()
-    if prior in others:
-        require(state.get("last_event")=="reloading final game save",
-                "Previous source Player remains present; will not terminate it or replay")
-        player=system.adopt(prior)
-        others=[x for x in others if x!=prior]
-    else:
-        require(not args.inspect_only and args.approved_remote_resume,
-                "Reload needs an approved remote resume; inspection does not launch")
-        player=None
-    if others:
-        evidence.say("Preserving unrelated or unmanaged VASSAL Player(s): "+", ".join(map(str,others)))
-    folder=Path(tempfile.mkdtemp(prefix="reload_final_game_",dir=path.parent))
-    probes=folder/"readiness";probes.mkdir()
-    try:
-        if player is None:
-            player=system.launch(module,dest,folder/"player.log")
-            record(path,state,status="running",player_pid=player.pid,last_event="reloading final game save")
-        else:
-            evidence.say("Adopting recorded final game reload Player "+str(player.pid))
-            record(path,state,status="running",last_event="reloading final game save")
-        system.wait_ready(player,dest,"7","Soviet movement",newsha,probes)
-        outcome=state.get("outcome")
-        require(isinstance(outcome,dict),"Verified final outcome receipt missing")
-        require(outcome==final_result((dest.parent/"report.txt").read_text(),state["history"]),
-                "Final outcome no longer matches native receipt")
-        jar=Path(__file__).resolve().parent/"AthenaNextTurn.jar"
-        verify_final_reload(base,recovery,evidence,system,player,jar,dest,newsha,folder/"final-board",outcome)
-
-        system.check_command(player.pid,dest)
-        require(base.validated_checkpoint(dest,SUCCESS)==newsha and base.digest(source)==SOURCE_SHA,
-                "Checkpoint changed during reload")
-        state.pop("error",None)
-        record(path,state,status="passed",last_event="native final game reload verified")
-        evidence.record(status="verified_final_game",checkpoint=str(dest),checkpoint_sha256=newsha,proof=str(path),outcome=outcome)
-        evidence.say("WINNER VERIFIED: "+outcome["winner"]+"; basis="+outcome["basis"]+"; Moscow occupant="+outcome["occupant"]+"; prior capture events="+str(outcome["prior_capture_events"])+"; final-turn captures="+str(outcome["capture_events_turn7"]))
-        evidence.say("TURN 7 VERIFIED: native final game checkpoint reloaded: "+str(dest)+" SHA-256 "+newsha)
-        evidence.say("No prior turn was replayed; no unrelated Player was changed.")
-        return 0
-    except BaseException as e:
-        record(path,state,status="stopped",error=str(e) or type(e).__name__)
-        raise
-
-def verified_turn7(base,recovery,tests,anchor,sha):
-    require(anchor.name=="Athena_Turn03_Start.vsav" and anchor.is_file() and not anchor.is_symlink()
-            and tests.resolve() in anchor.resolve().parents,"Invalid previous Turn 3 anchor")
-    require(sha=="d8ec868c23f6a002b925fbae7d3b040331ae1162cad614aed45e6bd6b76890f9" and base.digest(anchor)==sha,
-            "Previous Turn 3 anchor hash changed")
-    lineage=((4,"59139c717813ea77e18a0b08dc20dd9e58bba9bff121c58894622827b2fdfd51"),(5,"a50a9ede99e99be83cfe26a3c129171d84f87440cc1ff1c0d54f31ba7e86693b"),(6,"0bf7aa9a31f280e928fb31a1f99914b17dc628c3c0466c33e49895ad256e82c0"),(7,SOURCE_SHA))
-    previous=anchor.resolve()
-    for turn,expected in lineage:
-        filename=f"Athena_Turn{turn:02d}_Start.vsav"
-        journals=list(tests.glob(f"Athena_Live_Run_Turn{turn-1}_*/journal.json"))
-        candidates=list(tests.rglob(filename))
-        require(len(journals)==1 and len(candidates)==1,f"Exactly one verified Turn {turn} lineage required")
-        proof=journals[0];source=candidates[0]
-        require(not proof.is_symlink() and not source.is_symlink() and source.is_file()
-                and tests.resolve() in source.resolve().parents and source.resolve()==proof.parent.resolve()/"apply"/filename,
-                f"Unsafe verified Turn {turn} lineage")
-        owner=recovery.read_json(proof)
-        require(owner.get("status")=="passed" and owner.get("stage")==turn-1
-                and owner.get("apply_started_stage")==turn-1 and owner.get("completed_stage")==turn-1
-                and owner.get("last_event")==f"native Turn {turn} reload verified",
-                f"Completed native Turn {turn} reload required")
-        require(owner.get("source_sha256")==sha and Path(owner.get("source","")).resolve()==previous,
-                f"Turn {turn} source lineage changed")
-        require(Path(owner.get("checkpoint","")).resolve()==source.resolve() and owner.get("sha256")==expected
-                and base.validated_checkpoint(source,f"FULL TURN PASSED: Turn {turn-1} -> Turn {turn}")==expected,
-                f"Verified Turn {turn} save digest changed")
-        previous=source.resolve();sha=expected
-    return previous,owner
-
-def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
-    tests=evidence.tests
-    require(bool(proof),"Previous native Turn 3 reload receipt required")
-    source,owner=verified_turn7(base,recovery,tests,anchor,anchor_sha)
-    sha=SOURCE_SHA
-    existing=histories(tests,base,recovery)
-    if existing:
-        path,state,dest,newsha=existing
-        if state.get("status")=="passed" and state.get("last_event")=="native final game reload verified":
-            evidence.say("TURN 7 ALREADY COMPLETE: verified final game checkpoint "+str(dest)+" SHA-256 "+newsha+"; no replay.")
-            evidence.say("WINNER VERIFIED: "+state["outcome"]["winner"]+"; "+state["outcome"]["basis"])
-            evidence.record(status="verified_final_game",checkpoint=str(dest),checkpoint_sha256=newsha)
-            return 0
-        evidence.say("TURN 7 SAVED: "+str(dest)+" SHA-256 "+newsha)
-        return reload_saved(args,evidence,base,recovery,source,path,state,dest,newsha)
-    history=history_audit(tests,base,source)
-    evidence.say("MOSCOW HISTORY: "+history["initial_owner_basis"]+" Last recorded owner="+history["owner"]+"; occupation events="+str(history["captures"]))
-    for recap in history["recaps"]:evidence.say(recap)
-    module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
-    require(module.is_file() and not module.is_symlink() and base.digest(module)==MODULE_SHA,"Installed module differs from the rules-verified module")
-    jar=Path(__file__).resolve().parent/"AthenaNextTurn.jar"
-    require(jar.is_file() and not jar.is_symlink() and base.digest(jar)==JAR_SHA,"Native Turn 7 controller integrity failed")
     system=scoped_reload_system(base,recovery,evidence,source);system.environment()
     system.auto_session_log_prompt=bool(args.approved_remote_resume and not args.inspect_only)
-    prior=owner.get("player_pid")
-    require(type(prior) is int and prior>1,"Invalid verified Turn 7 Player ID")
-    players=system.all_players()
-    # Adopt only a prior journal's exact managed source instance; do not
-    # attach to or close another game. Interrupted preflight has no apply.
-    owned=[prior] if prior in players else []
-    for path in tests.glob(PREFIX+"*/journal.json"):
-        j=recovery.read_json(path)
-        pid=j.get("player_pid")
-        if (j.get("apply_started_stage")==0 and j.get("completed_stage")==0 and type(pid) is int and pid in players
-                and j.get("source_sha256")==SOURCE_SHA and Path(j.get("source","")).resolve()==source.resolve()):
-            if pid not in owned:owned.append(pid)
-    require(len(owned)<=1,"Multiple recorded source Players; no gameplay")
-    if owned:
-        player=system.adopt(owned[0])
+    prior=state.get("player_pid");prior_source=state.get("player_source")
+    active=system.all_players()
+    if type(prior) is int and prior in active:
+        require(prior_source==str(source),"Recorded managed Player holds a different checkpoint; no gameplay")
+        player=system.adopt(prior)
     else:
-        require(not args.inspect_only,"No managed Player open; inspection cannot launch one")
-        player=None
-    others=[pid for pid in players if pid not in owned]
-    if others:evidence.say("Preserving unrelated or unmanaged VASSAL Player(s): "+", ".join(map(str,others)))
+        if active:evidence.say("Preserving unrelated VASSAL Players: "+",".join(map(str,active)))
+        folder=Path(tempfile.mkdtemp(prefix="launch_",dir=run));player=system.launch(module,source,folder/"player.log")
+        record(path,state,player_pid=player.pid,player_source=str(source),last_event="loading campaign checkpoint")
+    probes=Path(tempfile.mkdtemp(prefix=f"ready_t{turn}_",dir=run))
+    try:system.wait_ready(player,source,str(turn),phase,sha,probes)
+    except Exception as exc:
+        # Scenario may use either native legal starting tracker label; never
+        # ignore other exceptions or change a phase during this read-only check.
+        require(turn==1 and phase==START_PHASE and "Unexpected native turn/phase: 1 German panzer movement" in str(exc),str(exc))
+        probes=Path(tempfile.mkdtemp(prefix="ready_t1_panzer_",dir=run))
+        system.wait_ready(player,source,"1","German panzer movement",sha,probes)
+    return system,player
+def retire_owned(system,player,source):
+    system.check_command(player.pid,source)
+    system.retire(player)
+    require(player.pid not in system.players(),"Managed Player did not retire")
+def reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,turn,sha):
+    folder=Path(tempfile.mkdtemp(prefix="verify_",dir=run))/"native"
+    _,text=native_call(base,recovery,evidence,system,player,jar,source,folder,"verify-final",turn,sha)
+    board=receipt_line(text,"CAMPAIGN RELOAD BOARD SHA-256: ",r"[0-9a-f]{64}")
+    actual=receipt_line(text,"MOSCOW RELOAD OCCUPANT: ",r"German|Soviet|none")
+    last=state["turns"][-1]
+    require(board==last["board_sha256"] and actual==last["occupant"],"Reloaded military state or city occupant differs")
+    last["reload_verified"]=True
+    record(path,state,last_event="native checkpoint reload verified")
+    evidence.say("CHECKPOINT RELOAD VERIFIED: "+source.name+"; "+sha)
+    return text
+def process_result(turn,text,sha,state):
+    start=receipt_line(text,"MOSCOW START OCCUPANT: ",r"German|Soviet|none")
+    end=receipt_line(text,"MOSCOW SAVED OCCUPANT: ",r"German|Soviet|none")
+    board=receipt_line(text,"CAMPAIGN SAVED BOARD SHA-256: ",r"[0-9a-f]{64}")
+    events=capture_events(text)
+    owner=start if start!="none" else state["owner"]
+    if events:owner=events[-1]
+    if end!="none":owner=end
+    captures=state["captures"]+[{"turn":turn,"side":x} for x in events]
+    stats=receipt_line(text,marker(turn)+"; ",r"moves=\d+ reinforcements=\d+ combats=\d+ native rolls=\d+ loss actions=\d+ hex steps=\d+")
+    return owner,captures,{"turn":turn,"sha256":sha,"board_sha256":board,"occupant":end,
+        "owner":owner,"stats":stats,"reload_verified":False}
+def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
+    tests=evidence.tests
+    old=verify_old_game(base,tests)
+    module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
+    jar=Path(__file__).resolve().parent/"AthenaNextTurn.jar"
+    require(module.is_file() and not module.is_symlink() and base.digest(module)==MODULE_SHA,"Installed module differs from verified native setup")
+    require(jar.is_file() and not jar.is_symlink() and base.digest(jar)==JAR_SHA,"Signed native campaign controller differs")
+    parent=args.root/"Campaigns";run=parent/CAMPAIGN;path=run/"journal.json"
     if args.inspect_only:
-        folder=evidence.folder/"turn7-inspect";folder.mkdir()
-        system.wait_ready(player,source,"7",PHASE,sha,folder)
-        invoke(base,recovery,evidence,system,player,jar,source,evidence.folder/"dry-run","dry-run")
-        evidence.record(status="turn7_native_preflight",checkpoint=str(source),checkpoint_sha256=sha)
+        if path.is_file():evidence.say("CAMPAIGN STATUS: "+json.dumps(recovery.read_json(path),sort_keys=True)[:5500])
+        else:evidence.say("Fresh campaign not started. Inspection does not launch a game.")
         return 0
-    require(args.approved_remote_resume,"Explicit authorized remote continuation required")
-    run=Path(tempfile.mkdtemp(prefix=PREFIX,dir=tests))
-    path=run/"journal.json"
-    state={"status":"running","stage":7,"completed_stage":0,"apply_started_stage":0,
-           "source":str(source),"source_sha256":sha,"policy":"deterministic-normal", "checkpoint":str(source),"sha256":sha}
-    record(path,state,last_event="checking native Turn 7")
+    require(args.approved_remote_resume,"Fresh campaign start requires authorized remote command")
+    require(not parent.is_symlink() and not run.is_symlink(),"Unsafe campaign directory")
+    parent.mkdir(exist_ok=True)
+    if not path.exists():
+        require(not run.exists(),"Interrupted setup creation; no automatic overwrite")
+        path,state=create_new(base,module,run)
+        evidence.say("FRESH GAME: exact module's German historical setup verified; prior final game preserved.")
+    else:
+        require(path.is_file() and not path.is_symlink(),"Unsafe campaign journal")
+        state=recovery.read_json(path)
     try:
-        if player is None:
-            player=system.launch(module,source,run/"player.log")
-        else:
-            evidence.say("ADOPTING VERIFIED TURN 7 PLAYER: "+str(player.pid))
-        record(path,state,player_pid=player.pid,last_event="loading verified Turn 7")
-        probes=run/"readiness";probes.mkdir()
-        system.wait_ready(player,source,"7",PHASE,sha,probes)
-        invoke(base,recovery,evidence,system,player,jar,source,run/"dry-run","dry-run")
-        require(base.digest(source)==SOURCE_SHA,"Source changed before apply")
-        record(path,state,last_event="native dry run verified")
-        record(path,state,apply_started_stage=7,last_event="Turn 7 apply started")
-        dest=invoke(base,recovery,evidence,system,player,jar,source,run/"apply","apply")
-        newsha=base.validated_checkpoint(dest,SUCCESS)
-        require(base.digest(source)==SOURCE_SHA,"Source changed during apply")
-        record(path,state,completed_stage=7,checkpoint=str(dest),sha256=newsha,last_event="native final game save verified")
-        outcome=final_result((dest.parent/"report.txt").read_text(),history)
-        record(path,state,outcome=outcome,history=history)
-        evidence.say("MOSCOW FINAL OUTCOME: "+outcome["winner"]+"; "+outcome["basis"])
-        evidence.say("TURN 7 COMPLETED: native final game save SHA-256 "+newsha)
-        try:
-            system.check_command(player.pid,source)
-            system.retire(player)
-        except Exception as e:
-            # The legacy retire method reports unrelated Players after it
-            # safely stops the owned source process. Don't close those games.
-            require(str(e)=="A VASSAL Player remains open; stop before loading another checkpoint"
-                and player.pid not in system.players(),"Managed Player retirement did not verify")
-        return reload_saved(args,evidence,base,recovery,source,path,state,dest,newsha)
-    except BaseException as e:
-        record(path,state,status="stopped",error=str(e) or type(e).__name__)
-        evidence.say("TURN 7 JOURNAL: "+str(path)+"; apply_started="+str(state["apply_started_stage"])+" completed="+str(state["completed_stage"]))
+        c,source,sha=check_history(base,run,state)
+        if c==7 and state.get("status")=="passed":
+            evidence.say("CAMPAIGN ALREADY COMPLETE: "+state["owner"]+" victory; "+str(source)+"; "+sha+"; no replay.")
+            return 0
+        # A prior controller could stop after a save, before retiring its exact
+        # managed source process. Retire only if its completed save is verified.
+        if c and state.get("player_source") not in (None,str(source)):
+            prior=state["player_pid"];oldsource=source_for(run,c-1)
+            require(state["player_source"]==str(oldsource),"Managed prior source inconsistent")
+            oldsystem=scoped_reload_system(base,recovery,evidence,oldsource);oldsystem.environment()
+            if prior in oldsystem.all_players():
+                oldplayer=oldsystem.adopt(prior);retire_owned(oldsystem,oldplayer,oldsource)
+            record(path,state,player_pid=None,player_source=None,last_event="previous saved Player retired")
+        for turn in range(c+1,8):
+            source=source_for(run,turn-1);sha=state["sha256"]
+            record(path,state,stage=turn,status="running",last_event="native Turn "+str(turn)+" preflight")
+            system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,START_PHASE)
+            if turn>1:reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,turn,sha)
+            stage=run/f"turn{turn:02d}"
+            # A failed preflight without apply may retry only in a new folder.
+            if stage.exists():
+                require(not (stage/"apply").exists(),"Unexpected prior apply folder; no replay")
+                require(not stage.is_symlink(),"Unsafe stage directory")
+                stage.rename(run/(stage.name+"-preflight-"+next(tempfile._get_candidate_names())))
+            stage.mkdir()
+            native_call(base,recovery,evidence,system,player,jar,source,stage/"dry-run","dry-run",turn,sha)
+            record(path,state,apply_started_stage=turn,last_event="native Turn "+str(turn)+" apply started")
+            dest,text=native_call(base,recovery,evidence,system,player,jar,source,stage/"apply","apply",turn,sha)
+            newsha=base.validated_checkpoint(dest,marker(turn))
+            require(base.digest(source)==sha,"Input checkpoint changed")
+            owner,captures,result=process_result(turn,text,newsha,state)
+            state["turns"].append(result)
+            record(path,state,completed_stage=turn,checkpoint=str(dest),sha256=newsha,board_sha256=result["board_sha256"],
+                   owner=owner,captures=captures,last_event="native Turn "+str(turn)+" save verified")
+            evidence.say("TURN "+str(turn)+" SAVED: "+result["stats"]+"; Moscow owner="+owner)
+            retire_owned(system,player,source)
+            record(path,state,player_pid=None,player_source=None,last_event="native saved Player retired")
+        source=source_for(run,7);sha=state["sha256"]
+        system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,7,sha,"Soviet movement")
+        report=reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,7,sha)
+        require(base.digest(old)==PRIOR_FINAL_SHA and base.validated_checkpoint(source,marker(7))==sha,"Final or previous verified game changed")
+        record(path,state,status="passed",last_event="complete autonomous campaign native final reload verified")
+        evidence.record(status="verified_autonomous_campaign",checkpoint=str(source),checkpoint_sha256=sha,winner=state["owner"],proof=str(path))
+        for row in state["turns"]:evidence.say("CAMPAIGN TURN "+str(row["turn"])+": "+row["stats"]+"; native reload verified="+str(row["reload_verified"]))
+        for line in report.splitlines():
+            if line.startswith(("MOSCOW RELOAD","CAMPAIGN RELOAD")):evidence.say(line)
+        evidence.say("AUTONOMOUS CAMPAIGN VERIFIED: 7/7 turns, winner="+state["owner"]+"; Moscow captures="+str(state["captures"]))
+        evidence.say("FINAL GAME: "+str(source)+" SHA-256 "+sha+"; original game preserved; no prior turn replayed.")
+        return 0
+    except BaseException as exc:
+        record(path,state,status="stopped",error=str(exc) or type(exc).__name__)
+        evidence.say("CAMPAIGN JOURNAL: "+str(path)+"; started="+str(state.get("apply_started_stage"))+" completed="+str(state.get("completed_stage")))
         raise

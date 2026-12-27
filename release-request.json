@@ -1,16 +1,16 @@
 {
-  "release": "battle-for-moscow-phase-recovery-016",
+  "release": "battle-for-moscow-phase-recovery-017",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "871d467b8263b738c66bd77e619be1ca3ebb3d6ce51e35fe904c2cc79ecc767a",
-      "sha256": "3b8b458ff18a4762207973679c63a04e26aee6a3fac7895dc35934d507d6478f",
+      "before": "3b8b458ff18a4762207973679c63a04e26aee6a3fac7895dc35934d507d6478f",
+      "sha256": "e4508bd1208995f8c78d6029eeaa93c5eb2697490a026ae38fa4266d44cdbe42",
       "encoding": "raw"
     },
     {
       "path": "Remote/AthenaNextTurn.jar",
-      "before": "875a6ba883d34c753dabbf6c7a5eaec81d35046ca426174c3696a700b28bac58",
-      "sha256": "9aa0d55ee97de9cd9115a2e2bbc74eaeddf18f254874e224ef8507eb66ebb38b",
+      "before": "9aa0d55ee97de9cd9115a2e2bbc74eaeddf18f254874e224ef8507eb66ebb38b",
+      "sha256": "d73178afc80d1767e6acb5c9c3852c9465d4ed86a075cd91ff26ebcc0e97dd0a",
       "encoding": "base64"
     }
   ]

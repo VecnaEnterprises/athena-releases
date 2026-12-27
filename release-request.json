@@ -1,10 +1,10 @@
 {
-  "release": "battle-for-moscow-fresh-wizard-011",
+  "release": "battle-for-moscow-observer-label-012",
   "files": [
     {
       "path": "Remote/athena_recovery.py",
-      "before": "70fe81b4c04443b17791085aafad0fb5b021efb0caa05a5107f90b94dbfded28",
-      "sha256": "2745750a847da6d51bc79bcdbdf2a1b3af5ece38a476f461bfd9bea026f63773",
+      "before": "2745750a847da6d51bc79bcdbdf2a1b3af5ece38a476f461bfd9bea026f63773",
+      "sha256": "5e9fa70fc959d12079d11664f7c1dc69f15e048156b424bf85d7482d06f22f00",
       "encoding": "raw"
     }
   ]

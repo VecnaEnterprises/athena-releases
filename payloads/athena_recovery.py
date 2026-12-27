@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Resume the existing verified Athena Turn 2 checkpoint, with read-only startup-dialog details. No game assets or rules engine included."""
+import argparse
+import base64
+import signal
+import time
+import datetime as dt
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+DEFAULT_ROOT = Path("/Volumes/Athena Storage/Games/VASSAL/AthenaBridge")
+T2 = "Athena_Turn02_Start.vsav"
+T3 = "Athena_Turn03_Start.vsav"
+OLD = "Athena_BFM_Live_Workflow"
+MAX_LOG = 96 * 1024
+MAX_TOTAL = 2 * 1024 * 1024
+
+class Halt(RuntimeError):
+    pass
+
+def load_base(root):
+    p = root / "Engine" / OLD / "athena_live.py"
+    if not p.is_file():
+        raise Halt(f"Existing live workflow missing: {p}")
+    spec = importlib.util.spec_from_file_location("athena_live_existing", p)
+    mod = importlib.util.module_from_spec(spec)
+    # Existing workflow is a known installed program, not a newly downloaded module.
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(mod)
+    return mod, p
+
+def read_json(p):
+    try:
+        value = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("not an object")
+        return value
+    except (OSError, ValueError) as e:
+        raise Halt(f"Unreadable journal, cannot safely continue: {p}: {e}") from e
+
+def checkpoint(base, p, marker):
+    try:
+        return base.validated_checkpoint(p, marker)
+    except Exception as e:
+        raise Halt(f"Checkpoint not verified — no replay: {p}: {e}") from e
+
+def select_action(tests, base, force_reload=False):
+    histories = []
+    for p in sorted(tests.glob("Athena_Live_Run_*/journal.json")):
+        # The separate Turn 3 controller verifies its own stage-3 receipts.
+        if p.parent.name.startswith("Athena_Live_Run_Turn3_"):
+            continue
+        j = read_json(p)
+        a, c = j.get("apply_started_stage", 0), j.get("completed_stage", 0)
+        if type(a) is not int or type(c) is not int or a not in (0,1,2) or c not in (0,1,2):
+            raise Halt(f"Invalid stage counters in {p}")
+        if a > c:
+            raise Halt(f"An earlier apply may have changed the board: {p}. Review the evidence; no automatic replay.")
+        histories.append((p,j))
+
+    candidates = {}
+    for name, marker in [(T2, "TURN RUN PASSED"), (T3, "FULL TURN PASSED")]:
+        paths = sorted(tests.rglob(name))
+        if len(paths) > 1:
+            raise Halt(f"Multiple {name} checkpoints; select the correct one after review. No replay.")
+        if paths:
+            p = paths[0]
+            if p.is_symlink() or not p.is_file() or tests.resolve() not in p.resolve().parents:
+                raise Halt(f"Unsafe checkpoint path: {p}")
+            h = checkpoint(base,p,marker)
+            candidates[name] = (p.resolve(),h)
+
+    # A verified saved file is required to substantiate prior claimed completion.
+    for journal, j in histories:
+        c = j.get("completed_stage",0)
+        if not c:
+            continue
+        k = T2 if c == 1 else T3
+        if k not in candidates:
+            raise Halt(f"Prior journal claims completion but checkpoint is missing: {journal}")
+        p, h = candidates[k]
+        if j.get("sha256") != h or Path(j.get("checkpoint","")).resolve() != p:
+            raise Halt(f"Prior journal and checkpoint disagree: {journal}")
+
+    if T3 in candidates:
+        p,h = candidates[T3]
+        if T2 not in candidates:
+            raise Halt("Turn 3 exists but verified Turn 2 is missing; review prior records.")
+        if not force_reload:
+            for journal,j in histories:
+                if (j.get("status") == "passed" and j.get("completed_stage") == 2
+                    and j.get("last_event") == "native Turn 3 reload verified"
+                    and j.get("sha256") == h and Path(j.get("checkpoint","")).resolve() == p):
+                    return "already_verified",p,h,str(journal)
+            for receipt in sorted(tests.glob("Athena_Diagnostics_*/continuation.json"), reverse=True):
+                j = read_json(receipt)
+                if (j.get("status") == "verified_reload" and j.get("checkpoint_sha256") == h
+                    and Path(j.get("checkpoint","")).resolve() == p):
+                    return "already_verified",p,h,str(receipt)
+        return "reload_final",p,h,None
+    if force_reload:
+        raise Halt("No verified Turn 3 checkpoint to reload.")
+    if T2 in candidates:
+        p,h = candidates[T2]
+        return "resume_turn2",p,h,None
+    return "start",None,None,None
+
+def redact(text):
+    # Only bounded workflow logs are gathered, never environment variables or shell history.
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}", "[REDACTED]", text)
+    text = re.sub(r"(?im)(\b(?:api[_ -]?key|access[_ -]?token|authorization|password)\s*[:=]\s*)([^\n]+)",r"\1[REDACTED]",text)
+    return text
+
+def tail(path):
+    with path.open("rb") as f:
+        f.seek(max(0,path.stat().st_size-MAX_LOG))
+        return redact(f.read(MAX_LOG).decode("utf-8","replace"))
+
+class Evidence:
+    def __init__(self, tests):
+        self.tests=tests
+        self.folder=Path(tempfile.mkdtemp(prefix="Athena_Diagnostics_",dir=tests))
+        self.transcript=self.folder/"terminal.txt"
+        self.receipt={}
+        self.say(f"DIAGNOSTICS: {self.folder}")
+    def say(self,msg):
+        print(msg,flush=True)
+        with self.transcript.open("a",encoding="utf-8") as f:
+            f.write(redact(str(msg))+"\n")
+    def record(self,**kw):
+        self.receipt.update(kw)
+        p=self.folder/"continuation.tmp"
+        p.write_text(json.dumps(self.receipt,indent=2),encoding="utf-8")
+        p.replace(self.folder/"continuation.json")
+    def env(self,base):
+        lines=[f"Python: {sys.version.split()[0]}",f"Platform: {platform.system()} {platform.release()} {platform.machine()}",
+               f"UTC: {dt.datetime.now(dt.timezone.utc).isoformat()}"]
+        try:
+            h=base.java_home()
+            lines.append(f"Full JDK: {h}")
+            for title,args in [("Java version",[str(h/"bin/java"),"-version"]),
+                               ("Java instrumentation",[str(h/"bin/java"),"--list-modules"]),
+                               ("Player detection",[str(h/"bin/jcmd"),"-l"])]:
+                try:
+                    r=subprocess.run(args,capture_output=True,text=True,timeout=15)
+                    s=r.stdout+r.stderr
+                    if title=="Java instrumentation":
+                        s="\n".join(x for x in s.splitlines() if x.split("@")[0] in ("java.instrument","jdk.attach"))
+                    elif title=="Player detection":
+                        s="\n".join(x for x in s.splitlines() if "VASSAL.launch.Player" in x) or "(no Player found by jcmd)"
+                    lines.append(f"{title} (exit {r.returncode}):\n{s.strip()}")
+                except Exception as e:
+                    lines.append(f"{title}: {e}")
+        except Exception as e:
+            lines.append(f"JDK discovery: {e}")
+        (self.folder/"environment.txt").write_text(redact("\n".join(lines)+"\n"),encoding="utf-8")
+    def collect(self):
+        # Gather bounded text only from up to three newest existing workflow runs.
+        runs=sorted([p for pattern in ("Athena_Live_Run_*","Athena_Launch_*")
+                     for p in self.tests.glob(pattern) if p.is_dir() and not p.is_symlink()],
+                    key=lambda p:p.stat().st_mtime,reverse=True)[:3]
+        total=0
+        collected=0
+        dest=self.folder/"workflow_logs"
+        for run in runs:
+            files=sorted([p for p in run.rglob("*") if p.is_file() and not p.is_symlink()
+                          and (p.name in ("journal.json","player.log","report.txt") or
+                               re.fullmatch(r"(probe|attach-error)-\d+\.txt",p.name))],
+                         key=lambda p:(p.name not in ("journal.json","report.txt"),p.name!="player.log",str(p)))
+            for p in files:
+                if total>=MAX_TOTAL or collected>=100:
+                    break
+                if run.resolve() not in p.resolve().parents:
+                    continue
+                try:
+                    s=tail(p)
+                    b=s.encode("utf-8")
+                    if total+len(b)>MAX_TOTAL:
+                        continue
+                    q=dest/run.name/p.relative_to(run)
+                    q.parent.mkdir(parents=True,exist_ok=True)
+                    q.write_bytes(b)
+                    total+=len(b);collected+=1
+                except OSError as e:
+                    self.say(f"Could not copy log {p.name}: {e}")
+        self.say(f"Collected {collected} bounded workflow logs (no save games or VM data).")
+    def bundle(self):
+        self.collect()
+        out=self.folder/"Athena_Diagnostics.zip"
+        with zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(self.folder.rglob("*")):
+                if p.is_file() and p!=out and not p.is_symlink():
+                    z.write(p,p.relative_to(self.folder))
+        # Confirm ZIP is readable before reporting it.
+        with zipfile.ZipFile(out) as z:
+            if z.testzip() is not None:
+                raise Halt("Diagnostic ZIP failed CRC check")
+        print(f"UPLOAD THIS REPORT: {out}",flush=True)
+        return out
+
+
+# Read-only Java 21 probe, compatible with the installed full JDK 25.
+PROBE_SHA = '94abd1b55d3abbd9902ea3472f0e0878c7a2eb9d472919e797f59ecdb4f6f73f'
+PROBE_B64 = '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'
+
+def matching_owner(tests, pid, source):
+    """Require a previous interrupted startup for this exact source and PID."""
+    matches=[]
+    for p in sorted(tests.glob("Athena_Live_Run_*/journal.json")):
+        j=read_json(p)
+        if j.get("status")!="stopped" or j.get("player_pid")!=pid:
+            continue
+        if j.get("apply_started_stage",0)>j.get("completed_stage",0):
+            raise Halt("Prior apply may have changed the board; cannot adopt.")
+        if j.get("completed_stage") != (1 if source.name==T2 else 2):
+            continue
+        if j.get("last_event") != ("loading source" if source.name==T2 else "reloading final save"):
+            continue
+        if Path(j.get("checkpoint","")).resolve()!=source:
+            continue
+        matches.append(p)
+    if not matches:
+        raise Halt("Open Player is not identified as a previous failed startup. Close only the VASSAL Player window normally, without saving, and retry this recovery.")
+    # Repeated interrupted attempts may describe the same exact checkpoint and PID.
+    return max(matches,key=lambda p:p.stat().st_mtime_ns)
+
+class AttachedPlayer:
+    """A prior managed Player, identified by journal, full command and checkpoint."""
+    def __init__(self,pid,system): self.pid=pid;self.system=system
+    def poll(self): return None if self.pid in self.system.players() else 0
+    def terminate(self):
+        self.system.check_command(self.pid,self.system.adopt_source)
+        os.kill(self.pid,signal.SIGTERM)
+    def wait(self,timeout):
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            if self.poll() is not None:return 0
+            time.sleep(1)
+        raise subprocess.TimeoutExpired(["VASSAL Player",str(self.pid)],timeout)
+
+def create_classes(base,evidence,source,adopt_pid):
+    class RecoverySystem(base.System):
+        def __init__(self):
+            super().__init__(base.java_home())
+            self.adopt_pid=adopt_pid; self.adopt_source=source
+            self.jar=evidence.folder/"DialogProbe.jar"
+            blob=base64.b64decode(PROBE_B64)
+            if hashlib.sha256(blob).hexdigest()!=PROBE_SHA: raise Halt("Probe integrity check failed")
+            self.jar.write_bytes(blob)
+        def check_command(self,pid,expected):
+            out=subprocess.run([str(self.jcmd),str(pid),"VM.command_line"],capture_output=True,text=True,timeout=15,check=True).stdout
+            # Require the exact canonical module and checkpoint arguments in the
+            # same native command line constructed by the existing workflow.
+            module=evidence.tests.parent/"Modules/BattleForMoscowGDW-1.3.0.vmod"
+            wanted="java_command: VASSAL.launch.Player --load -- "+str(module)+" "+str(expected)
+            if wanted not in out.splitlines():
+                raise Halt("Existing Player command is not the exact managed checkpoint launch. Close the VASSAL Player normally without saving.")
+        def launch(self,module,current,logfile):
+            if self.adopt_pid is None:
+                return super().launch(module,current,logfile)
+            if current.resolve()!=self.adopt_source or self.players()!=[self.adopt_pid]:
+                raise Halt("Managed Player or checkpoint changed before recovery.")
+            self.check_command(self.adopt_pid,current)
+            p=AttachedPlayer(self.adopt_pid,self)
+            logfile.write_text("Adopted managed Player "+str(p.pid)+" from prior interrupted startup.\n")
+            self.adopt_pid=None
+            evidence.say("REUSING EXISTING PLAYER: "+str(p.pid)+" — no restart of Turn 1 or the Turn 2 startup.")
+            return p
+        def invoke(self,process,stage,source,dest,report,mode,policy):
+            if stage!=2:
+                return super().invoke(process,stage,source,dest,report,mode,policy)
+            jar=Path(__file__).resolve().parent/"AthenaNativeNormalized.jar"
+            base.need(jar.is_file() and not jar.is_symlink() and base.digest(jar)=="d022f28c0148fffe9a586af08e7d73b3012aeb098a2189d907d09f7a1abe6be6","Native normalization controller integrity check failed")
+            base.need(process.poll() is None and self.players()==[process.pid],"Owned Player no longer active")
+            args=[str(self.java),"--add-modules","jdk.attach","-cp",str(jar),
+                  "athena.turn10native.FullTurnClient",str(process.pid),str(jar),str(report),str(source),str(dest),mode,policy]
+            # Same native dry-run/apply journal gates; never retry an apply.
+            try:
+                subprocess.run(args,check=True)
+            except subprocess.CalledProcessError:
+                # A bounded native failure excerpt returns through the existing
+                # compressed TRIGGERcmd feedback; no arbitrary local file reads.
+                if report.is_file() and not report.is_symlink():
+                    lines=tail(report).splitlines()
+                    chosen=[l for l in lines if l.startswith(("EDGE ORIGIN EVIDENCE:","EDGE CORRECTION","PREFLIGHT CANDIDATE","ACTION START:","STOP:","DIAGNOSTIC"))]
+                    if chosen:
+                        detail="\n".join(chosen[-16:])[-2800:]
+                        evidence.say("NATIVE CONTROLLER DIAGNOSTICS:\n"+detail)
+                raise
+        def wait_ready(self,process,source,turn,phase,hash_,folder):
+            deadline=time.monotonic()+600
+            n=0;last=None;modal=False;next_modal_notice=0
+            while time.monotonic()<deadline:
+                base.need(process.poll() is None,"Player exited before checkpoint was ready")
+                if self.players()!=[process.pid]:
+                    time.sleep(2);continue
+                n+=1
+                report=folder/f"probe-{n:03d}.txt"
+                args=[str(self.java),"--add-modules","jdk.attach","-cp",str(self.jar),
+                      "athena.recovery.DialogProbeClient",str(process.pid),str(self.jar),str(report),str(source),str(turn),phase,hash_]
+                try:
+                    r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=35)
+                except subprocess.TimeoutExpired as e:
+                    raise Halt("Read-only probe timed out. No apply initiated. Inspect the Player.") from e
+                if r.returncode:
+                    (folder/f"attach-error-{n:03d}.txt").write_text(redact(r.stdout))
+                    raise Halt("Read-only attach failed: "+redact(r.stdout[-1200:]))
+                value=report.read_text().strip()
+                # Redact key/password-like strings in retained/displayed output.
+                report.write_text(redact(value)+"\n")
+                if value.startswith("READY:"):
+                    evidence.say(value)
+                    if modal:
+                        evidence.say("Startup dialog cleared; verified the native turn, phase, and checkpoint. Do not touch the board during apply.")
+                    return
+                if not value.startswith("WAIT:"):raise Halt(redact(value))
+                if value.startswith("WAIT: Modal dialog"):
+                    modal=True
+                    if value!=last or time.monotonic()>=next_modal_notice:
+                        evidence.say(redact(value))
+                        evidence.say("ACTION NEEDED in VASSAL: read the startup dialog. If it is a normal startup/side-selection dialog, resolve it for the private offline game; do not move counters, advance phases, accept a save/overwrite, or dismiss an error blindly. Unknown dialog: copy the text here and leave it open.")
+                        next_modal_notice=time.monotonic()+60
+                elif value!=last:evidence.say(redact(value))
+                last=value
+                time.sleep(4)
+            raise Halt("Player startup still blocked after 10 minutes; no apply initiated. Preserve the window and diagnostic report.")
+    class RecoveryWorkflow(base.Workflow):
+        def validate(self):
+            if self.system.adopt_pid is None:
+                return super().validate()
+            base.need(self.tests.is_dir(),"Tests not found")
+            base.need(self.module.is_file(),"Installed module not found")
+            for name,h in base.JARS.items():base.need(base.digest(base.HERE/name)==h,"Controller integrity failed: "+name)
+            self.system.environment()
+            base.need(self.system.players()==[self.system.adopt_pid],"Unexpected Player count")
+            self.system.check_command(self.system.adopt_pid,self.system.adopt_source)
+    return RecoverySystem,RecoveryWorkflow
+
+def execute(args,evidence,base,program):
+    evidence.env(base)
+    action,source,h,proof=select_action(evidence.tests,base,args.reload_final)
+    evidence.record(status="selected",action=action,checkpoint=str(source) if source else None,checkpoint_sha256=h,proof=proof,policy=args.policy)
+    evidence.say("RECOVERY DECISION: "+action)
+    if action=="already_verified":
+        if args.approved_remote_resume or args.inspect_only:
+            # Fixed, signed single-turn continuation; no arbitrary command arguments.
+            import athena_play
+            return athena_play.execute(args,evidence,base,sys.modules[__name__],source,h,proof)
+        evidence.say("Native Turn 3 was already reloaded and verified. No replay.");return 0
+    if action=="start":
+        raise Halt("No verified Turn 2 checkpoint found. This recovery never restarts Turn 1.")
+    original=base.System(base.java_home())
+    original.environment()
+    players=original.players()
+    if len(players)>1:raise Halt("Multiple VASSAL Players open. Close unrelated players normally without saving.")
+    pid=players[0] if players else None
+    if pid is not None:
+        owner=matching_owner(evidence.tests,pid,source)
+        evidence.say("Previous managed Player identified: "+str(owner))
+    RecoverySystem,RecoveryWorkflow=create_classes(base,evidence,source,pid)
+    system=RecoverySystem(); workflow=RecoveryWorkflow(args.root,system,args.policy)
+    if pid is not None:
+        system.check_command(pid,source)
+        evidence.say("Only proceed if no counters, phases, or other game state were manually changed after the startup failure.")
+        if not args.inspect_only:
+            if args.approved_remote_resume:
+                evidence.say("Explicit remote resume requested. Prior board must have remained untouched.")
+            elif not sys.stdin.isatty() or input("If the board is untouched, type RESUME: ").strip()!="RESUME":
+                raise Halt("Resume not authorized. No game actions.")
+    if args.inspect_only:
+        if pid is None:raise Halt("No Player currently open to inspect. Use normal resume to launch the verified checkpoint.")
+        folder=evidence.folder/"inspect";folder.mkdir()
+        system.wait_ready(AttachedPlayer(pid,system),source,"2" if source.name==T2 else "3","German reinforcements",h,folder)
+        evidence.record(status="inspected");return 0
+    if action=="reload_final":
+        # Launch or reuse the verified final save, without any game actions.
+        workflow.launch_only(source)
+        if checkpoint(base,source,"FULL TURN PASSED")!=h:raise Halt("Final checkpoint changed")
+        evidence.record(status="verified_reload",return_code=0)
+    else:
+        workflow.execute(source)
+        next_action,final,sha,proof=select_action(evidence.tests,base)
+        if next_action!="already_verified":raise Halt("Final checkpoint/journal could not be confirmed")
+        evidence.record(status="verified_workflow",return_code=0,checkpoint=str(final),checkpoint_sha256=sha,proof=proof)
+    evidence.say("MILESTONE VERIFIED: native Turn 3 checkpoint reloaded. This is not a complete game.")
+    return 0
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root",type=Path,default=DEFAULT_ROOT)
+    ap.add_argument("--policy",choices=("ollama","deterministic"),default="ollama")
+    ap.add_argument("--inspect-only",action="store_true",help="Inspect existing Player without game actions.")
+    ap.add_argument("--reload-final",action="store_true")
+    ap.add_argument("--approved-remote-resume",action="store_true",help="Explicit authorization for the fixed remote resume command; board must be untouched.")
+    args=ap.parse_args();args.root=args.root.expanduser().resolve()
+    tests=args.root/"Tests"
+    if not tests.is_dir():
+        print("STOP: Tests directory not found:",tests,file=sys.stderr);return 1
+    evidence=Evidence(tests);rc=1
+    try:
+        # Lock both prior entrypoints to prevent overlap with the existing workflow.
+        with (tests/".athena_continue.lock").open("a") as continuation, (tests/".athena_live.lock").open("a") as live:
+            for lock in (continuation,live):
+                try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:raise Halt("Another Athena run is still active. Do not interrupt or start a second workflow.")
+            base,program=load_base(args.root)
+            rc=execute(args,evidence,base,program)
+    except (Exception,KeyboardInterrupt) as e:
+        evidence.say("STOP: "+(str(e) or type(e).__name__))
+        evidence.record(status="stopped",error=str(e) or type(e).__name__)
+    finally:
+        try:evidence.bundle()
+        except Exception as e:evidence.say("Could not bundle logs: "+str(e));rc=1
+    return rc
+if __name__=="__main__":sys.exit(main())

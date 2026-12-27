@@ -1,11 +1,23 @@
 {
-  "release": "battle-for-moscow-final-reload-008",
+  "release": "battle-for-moscow-autonomous-009",
   "files": [
     {
       "path": "Remote/athena_recovery.py",
-      "before": "528942fc2d134c4b245f35ac2290e219c2e567447e874a208c255f6165541a04",
-      "sha256": "510da992e52237aacc454b9eb5b9a72080f4bf4da43f84c6799eee873b34e140",
+      "before": "510da992e52237aacc454b9eb5b9a72080f4bf4da43f84c6799eee873b34e140",
+      "sha256": "895def5d74a4e1acaa592111b52f5f9fb71d1352c5f7adfa1df4f40979d198d8",
       "encoding": "raw"
+    },
+    {
+      "path": "Remote/athena_play.py",
+      "before": "9de4d6164789f62680edc0a5a5581351c9611e130997e5ef070dec50bd001032",
+      "sha256": "604a6f81e1aeaaba078041daf235c26635b5061b01096a75a60bdd4a3f55f6db",
+      "encoding": "raw"
+    },
+    {
+      "path": "Remote/AthenaNextTurn.jar",
+      "before": "40e08399530b7d718211d29560c6ef398a6631cdf149af1299a5de2023251cfc",
+      "sha256": "8a90c37a507dca9e348cf7651ce0276ce338a549ba62c73aa15a04a9ab03d3e6",
+      "encoding": "base64"
     }
   ]
 }

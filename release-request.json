@@ -1,16 +1,10 @@
 {
-  "release": "battle-for-moscow-fresh-profile-010",
+  "release": "battle-for-moscow-fresh-wizard-011",
   "files": [
     {
       "path": "Remote/athena_recovery.py",
-      "before": "895def5d74a4e1acaa592111b52f5f9fb71d1352c5f7adfa1df4f40979d198d8",
-      "sha256": "70fe81b4c04443b17791085aafad0fb5b021efb0caa05a5107f90b94dbfded28",
-      "encoding": "raw"
-    },
-    {
-      "path": "Remote/athena_play.py",
-      "before": "604a6f81e1aeaaba078041daf235c26635b5061b01096a75a60bdd4a3f55f6db",
-      "sha256": "18df4140225630ef2fe37a841ab10f3a2645e9a2eae78dac0c6adb97067d6287",
+      "before": "70fe81b4c04443b17791085aafad0fb5b021efb0caa05a5107f90b94dbfded28",
+      "sha256": "2745750a847da6d51bc79bcdbdf2a1b3af5ece38a476f461bfd9bea026f63773",
       "encoding": "raw"
     }
   ]

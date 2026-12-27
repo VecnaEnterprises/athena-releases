@@ -1,17 +1,17 @@
 {
+  "release": "battle-for-moscow-native-log-prompt-fix-003",
   "files": [
     {
-      "before": "5413cb595504c20ad4ca454e88ed115921c778d76778f125df031780f7fb4afc",
-      "encoding": "raw",
-      "path": "Remote/athena_play.py",
-      "sha256": "0101e9c5ae45e9c95ee466cb04cb5583695937bddb418620b942491a2f891a0d"
+      "path": "Remote/athena_recovery.py",
+      "before": "22f7df07035c9c607c8eb5138b2bf4036e3d4f0543797bb57c9d1b3f33be601f",
+      "sha256": "80e56f87a8bdc74ea2cf298bcbc7afddaab351b545a7049aa09631bc942f2cae",
+      "encoding": "raw"
     },
     {
-      "before": "821f9d22d231e625438bc8e8e3671e8d117b552d8cab0a1306638ac32772dea0",
-      "encoding": "base64",
-      "path": "Remote/AthenaNextTurn.jar",
-      "sha256": "72323fd301f44b20466a82070bd5561fc04cd6ec7d930cce65feb21653fda2e2"
+      "path": "Remote/athena_play.py",
+      "before": "0101e9c5ae45e9c95ee466cb04cb5583695937bddb418620b942491a2f891a0d",
+      "sha256": "7ebf4219f7128e4d3cf02bc190dbe121043f54de321d8487a17d1ad25ad65afb",
+      "encoding": "raw"
     }
-  ],
-  "release": "battle-for-moscow-native-save-reload-fix-002"
+  ]
 }

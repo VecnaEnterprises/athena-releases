@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """One-command offline campaign against the installed native VASSAL module."""
-import errno, hashlib, json, os, re, subprocess, tempfile, zipfile
+import errno, hashlib, json, os, re, secrets, subprocess, tempfile, zipfile
 from pathlib import Path
 
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
@@ -68,7 +68,29 @@ def scoped_reload_system(base,recovery,evidence,dest):
             return [pid for pid in self.all_players() if pid==self.owned_pid]
         def launch(self,module,current,logfile):
             require(self.owned_pid is None,"A managed reload Player is already recorded")
-            proc=super().launch(module,current,logfile)
+            run=next((p for p in current.parents if p.name==CAMPAIGN),None)
+            require(run is not None,"Campaign profile path missing")
+            home=run/"private-home"
+            require(not home.is_symlink(),"Unsafe private profile")
+            home.mkdir(mode=0o700,exist_ok=True)
+            require(home.is_dir(),"Campaign profile is not a directory")
+            # VASSAL 3.8.4 StandardConfig + Prefs.sanitize use this private
+            # Java Properties path. Do not read/change the Mac user's profile.
+            prefs=home/"Library/Application Support/VASSAL/prefs"
+            prefs.mkdir(parents=True,mode=0o700,exist_ok=True)
+            require(prefs.resolve().is_relative_to(home.resolve()),"Unsafe preferences path")
+            moduleprefs=prefs/"Battle_20_for_20_Moscow_20__2D__20_GDW"
+            require(not moduleprefs.is_symlink(),"Unsafe isolated identity preference")
+            if not moduleprefs.exists():
+                fd=os.open(moduleprefs,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                with os.fdopen(fd,"w",encoding="ascii") as f:
+                    f.write("RealName=Athena Campaign\nSecretName="+secrets.token_urlsafe(24)+"\n")
+                    f.flush();os.fsync(f.fileno())
+            args=[str(self.java),"-Xms512M","-Xmx1024M","-XX:+EnableDynamicAgentLoading",
+                  f"-Duser.home={home}",f"-Duser.dir={self.app}","-cp","Contents/Resources/Java/Vengine.jar",
+                  "VASSAL.launch.Player","--load","--",str(module),str(current)]
+            with logfile.open("xb") as f:
+                proc=subprocess.Popen(args,cwd=self.app,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
             self.owned_pid=proc.pid
             return proc
         def adopt(self,pid):
@@ -154,15 +176,28 @@ def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,ph
     module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
     system=scoped_reload_system(base,recovery,evidence,source);system.environment()
     system.auto_session_log_prompt=bool(args.approved_remote_resume and not args.inspect_only)
+    system.auto_fresh_setup=bool(args.approved_remote_resume and not args.inspect_only)
     prior=state.get("player_pid");prior_source=state.get("player_source")
     active=system.all_players()
+    if type(prior) is int and prior in active and state.get("player_profile")!="isolated":
+        require(turn==1 and state["completed_stage"]==state["apply_started_stage"]==0 and
+                prior_source==str(source) and base.digest(source)==SETUP_SHA,
+                "Cannot retire a nonisolated campaign Player after gameplay")
+        oldplayer=system.adopt(prior)
+        retire_owned(system,oldplayer,source)
+        evidence.say("Retired only the blocked fresh setup Player; no gameplay had started.")
+        record(path,state,player_pid=None,player_source=None)
+        prior=None
+        system=scoped_reload_system(base,recovery,evidence,source);system.environment()
+        system.auto_session_log_prompt=True;system.auto_fresh_setup=True
+        active=system.all_players()
     if type(prior) is int and prior in active:
         require(prior_source==str(source),"Recorded managed Player holds a different checkpoint; no gameplay")
         player=system.adopt(prior)
     else:
         if active:evidence.say("Preserving unrelated VASSAL Players: "+",".join(map(str,active)))
         folder=Path(tempfile.mkdtemp(prefix="launch_",dir=run));player=system.launch(module,source,folder/"player.log")
-        record(path,state,player_pid=player.pid,player_source=str(source),last_event="loading campaign checkpoint")
+        record(path,state,player_pid=player.pid,player_source=str(source),player_profile="isolated",last_event="loading campaign checkpoint")
     probes=Path(tempfile.mkdtemp(prefix=f"ready_t{turn}_",dir=run))
     try:system.wait_ready(player,source,str(turn),phase,sha,probes)
     except Exception as exc:

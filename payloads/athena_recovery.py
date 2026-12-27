@@ -248,6 +248,30 @@ class AttachedPlayer:
             time.sleep(1)
         raise subprocess.TimeoutExpired(["VASSAL Player",str(self.pid)],timeout)
 
+# Signed, narrowly bounded optional VASSAL startup-log dialog resolver.
+SESSION_LOG_SHA = "f150345940a9c8474730da41e2eaf2f4ca1ccb0ec226ea12ec6237b7b915dd15"
+SESSION_LOG_B64 = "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"
+SESSION_LOG_WAIT = "WAIT: Modal dialog [javax.swing.JDialog] title=; Label: New Session Beginning. Start new Logfile?; Button: Yes [enabled]; Button: No [enabled]; Button: Do not prompt again [enabled]"
+
+def resolve_session_log(system,process,source,turn,phase,hash_,folder):
+    # Only the exact managed Player, never a global UI action.
+    system.check_command(process.pid,source)
+    if process.poll() is not None or system.players()!=[process.pid]:
+        raise Halt("Managed reload Player changed; no dialog action")
+    payload=base64.b64decode(SESSION_LOG_B64)
+    if hashlib.sha256(payload).hexdigest()!=SESSION_LOG_SHA:
+        raise Halt("Native session-log resolver integrity failed")
+    jar=folder/"SessionLogAgent.jar"
+    with jar.open("xb") as f: f.write(payload)
+    report=folder/"session-log-resolution.txt"
+    args=[str(system.java),"--add-modules","jdk.attach","-cp",str(system.jar),
+          "athena.recovery.DialogProbeClient",str(process.pid),str(jar),str(report),str(source),str(turn),phase,hash_]
+    result=subprocess.run(args,capture_output=True,text=True,timeout=35)
+    if result.returncode: raise Halt("Exact optional log prompt resolution failed: "+redact(result.stdout[-500:])+" "+redact(result.stderr[-500:]))
+    value=report.read_text().strip()
+    if not value.startswith(("LOG PROMPT DECLINED:","NO DIALOG:")): raise Halt(redact(value))
+    return value
+
 def create_classes(base,evidence,source,adopt_pid):
     class RecoverySystem(base.System):
         def __init__(self):
@@ -299,7 +323,7 @@ def create_classes(base,evidence,source,adopt_pid):
                 raise
         def wait_ready(self,process,source,turn,phase,hash_,folder):
             deadline=time.monotonic()+600
-            n=0;last=None;modal=False;next_modal_notice=0
+            n=0;last=None;modal=False;next_modal_notice=0;session_log_attempted=False
             while time.monotonic()<deadline:
                 base.need(process.poll() is None,"Player exited before checkpoint was ready")
                 if self.players()!=[process.pid]:
@@ -324,6 +348,13 @@ def create_classes(base,evidence,source,adopt_pid):
                         evidence.say("Startup dialog cleared; verified the native turn, phase, and checkpoint. Do not touch the board during apply.")
                     return
                 if not value.startswith("WAIT:"):raise Halt(redact(value))
+                if value==SESSION_LOG_WAIT and getattr(self,"auto_session_log_prompt",False):
+                    if session_log_attempted: raise Halt("Optional native start-log prompt persisted after one bounded attempt")
+                    session_log_attempted=True
+                    evidence.say(resolve_session_log(self,process,source,turn,phase,hash_,folder))
+                    modal=True
+                    time.sleep(2)
+                    continue
                 if value.startswith("WAIT: Modal dialog"):
                     modal=True
                     if value!=last or time.monotonic()>=next_modal_notice:

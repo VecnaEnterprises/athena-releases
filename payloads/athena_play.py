@@ -266,6 +266,29 @@ def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,ph
         system=scoped_reload_system(base,recovery,evidence,source);system.environment()
         system.auto_session_log_prompt=True;system.auto_fresh_setup=True
         active=system.all_players()
+    # Java instrumentation cannot replace already-loaded classes in an
+    # adopted Player. A failed read-only preflight must not pin old native
+    # code after an authenticated controller update. Retire only the private
+    # instance at its verified checkpoint, before any apply intent.
+    if type(prior) is int and prior in active:
+        failed=run/f"turn{turn:02d}"
+        report=failed/"dry-run/report.txt"
+        if (state.get("completed_stage")==state.get("apply_started_stage")==turn-1
+                and prior_source==str(source) and state.get("player_profile")=="isolated"
+                and failed.is_dir() and not failed.is_symlink()
+                and not (failed/"apply").exists() and not (failed/"dry-run").is_symlink()
+                and report.is_file() and not report.is_symlink()
+                and base.digest(source)==sha):
+            lines=report.read_text(errors="strict").splitlines()
+            if any(x.startswith("STOP:") for x in lines) and not any(x.startswith(("ACTION START:","ROLL INTENT:")) for x in lines):
+                oldplayer=system.adopt(prior)
+                retire_owned(system,oldplayer,source)
+                record(path,state,player_pid=None,player_source=None,last_event="failed read-only preflight instance retired")
+                evidence.say("Retired only isolated Player after failed read-only preflight; checkpoint unchanged; reloading native controller.")
+                prior=None
+                system=scoped_reload_system(base,recovery,evidence,source);system.environment()
+                system.auto_session_log_prompt=True;system.auto_fresh_setup=True
+                active=system.all_players()
     if type(prior) is int and prior in active:
         require(prior_source==str(source),"Recorded managed Player holds a different checkpoint; no gameplay")
         player=system.adopt(prior)

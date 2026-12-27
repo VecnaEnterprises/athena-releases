@@ -1,0 +1,11 @@
+{
+  "files": [
+    {
+      "before": null,
+      "encoding": "raw",
+      "path": "Remote/athena_play.py",
+      "sha256": "25791f8be3e83d219ebe1071d8717d1835e7dd38bd78a8e81cab562924e0e044"
+    }
+  ],
+  "release": "publisher-transport-test-001"
+}

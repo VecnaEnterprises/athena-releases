@@ -6,7 +6,7 @@ from pathlib import Path
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
 SETUP_SHA="f7514ac648ddd52b81eaa69abf1ef41a88788752db0bb89255214057ce855a86"
 PRIOR_FINAL_SHA="f6ea4ecdea782b94d8b09093af9dbba2107fe1b01598c76ad5eb696b02430c7d"
-JAR_SHA="9cf62f755838f322d80c8bfeb473aad0e57e207ab408a4a7671d49b60f281f1f"
+JAR_SHA="f1f6d43da292da1301d07bf998391c31111903936f5373d3bf388acf2ebdebad"
 CAMPAIGN_PREFIX="BattleForMoscow_Autonomous_"
 FIRST_FINAL_SHA="d92d0fdfadfd47e1ae400768e74dbf025f242afcf44ffe55f6870867082fc24f"
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -416,7 +416,7 @@ def interrupted_decision(base,run,state):
 def commit_turn(base,path,state,turn,source,sha,dest,text,newsha):
     require(base.digest(source)==sha,"Input checkpoint changed")
     owner,captures,result=process_result(turn,text,newsha,state)
-    result["mechanics"]=[x for x in text.splitlines() if x.startswith(("REINFORCE POOL PASSED:","SHOCK ARMY ENTRY VERIFIED:","MOSCOW REPLACEMENT EXCEPTION VERIFIED:","RAIL PASSED:","CITY REPLACEMENT PASSED:","CITY CONTROL:","BATTLES LOCKED:","COMBAT ADVANCE PASSED:","FRIENDLY TRANSIT PASSED:","EXTENDED RETREAT PASSED:","NO LEGAL RETREAT:","NATIVE RESULT:","EXCHANGE PASSED:"))]
+    result["mechanics"]=[x for x in text.splitlines() if x.startswith(("REINFORCE POOL PASSED:","SHOCK ARMY ENTRY VERIFIED:","MOSCOW REPLACEMENT EXCEPTION VERIFIED:","RAIL PASSED:","CITY REPLACEMENT PASSED:","CITY CONTROL:","BATTLES LOCKED:","COMBAT ADVANCE PASSED:","FRIENDLY TRANSIT PASSED:","EXTENDED RETREAT PASSED:","NO LEGAL RETREAT:","NATIVE RESULT:","EXCHANGE PASSED:","WEATHER ENTRY VERIFIED:","WEATHER CHECKPOINT VERIFIED:","MOVEMENT RULE VERIFIED:","RETREAT RULE VERIFIED:","REPLACEMENT BUDGET VERIFIED:","SHOCK ELIGIBILITY VERIFIED:","COMBAT ODDS VERIFIED:","ODDS CAP SAFETY:"))]
     if "CITY OWNERS SAVED:" in text:
         cities=owner_dict(receipt_line(text,"CITY OWNERS SAVED: ",r"\S+"))
         require(cities["1103"]==owner,"Moscow ownership receipts disagree")
@@ -772,6 +772,41 @@ def night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
     evidence.say("BOUNDED TEST: paused safely at start of Turn "+str(t+1)+"; no full-campaign test.")
     return 0 if test_pass else 1
 
+NIGHT3_TURN=4
+def night3_scope(run,state):
+    return run.name==campaign_name(6) and state.get("night2_test_passed") is True and state.get("night3_test_passed") is not True
+def night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives):
+    t=NIGHT3_TURN
+    require(state["completed_stage"]==state["apply_started_stage"]==t,"Night 3 pause has no committed test turn")
+    target=source_for(run,t);sha=state["sha256"]
+    system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,target,t+1,sha,START_PHASE)
+    reload_check(base,recovery,evidence,system,player,jar,target,run,state,path,t+1,sha)
+    verify_archives(base,parent,recovery,archives)
+    retire_owned(system,player,target)
+    report=(target.parent/"report.txt").read_text().splitlines()
+    stats=state["turns"][-1]["stats"]
+    checks={
+        "mud_entry_and_clear_next_turn": "WEATHER ENTRY VERIFIED: Turn 4 mud=true" in report and "WEATHER CHECKPOINT VERIFIED: Turn 5 mud=false" in report,
+        "shock_entered_half_strength":any(x.startswith("SHOCK ARMY ENTRY VERIFIED: Turn 4; half strength") for x in report),
+        "replacement_budgets":sum(x.startswith("REPLACEMENT BUDGET VERIFIED:") for x in report)==2,
+        "all_movement_routes_verified":sum(x.startswith("MOVEMENT RULE VERIFIED:") for x in report)==int(re.search(r"moves=(\d+)",stats)[1]),
+        "all_combat_odds_verified":sum(x.startswith("COMBAT ODDS VERIFIED:") for x in report)==int(re.search(r"combats=(\d+)",stats)[1]),
+    }
+    categories=("RAIL PASSED:","FRIENDLY TRANSIT PASSED:","EXTENDED RETREAT PASSED:","NO LEGAL RETREAT:","MOSCOW REPLACEMENT EXCEPTION VERIFIED:","CITY REPLACEMENT PASSED:","CITY CONTROL:","EXCHANGE PASSED:","ODDS CAP SAFETY:","RETREAT RULE VERIFIED:","COMBAT ODDS VERIFIED:","SHOCK ELIGIBILITY VERIFIED:","REPLACEMENT BUDGET VERIFIED:")
+    counts={k:sum(x.startswith(k) for x in report) for k in categories}
+    test_pass=all(checks.values())
+    record(path,state,status="paused",player_pid=None,player_source=None,night3_test_passed=test_pass,
+        night3_live_checks=checks,night3_live_counts=counts,last_event="Night 3 bounded mechanics test saved and reload verified; paused at Turn 5")
+    evidence.say("NIGHT 3 LIVE TEST: "+("PASSED" if test_pass else "INCOMPLETE")+"; "+stats)
+    evidence.say("RULE CHECKS: "+json.dumps(checks,sort_keys=True))
+    evidence.say("LIVE MECHANICS: "+json.dumps(counts,sort_keys=True))
+    for k in ("SHOCK ARMY ENTRY VERIFIED:","SHOCK ELIGIBILITY VERIFIED:","WEATHER ENTRY VERIFIED:","WEATHER CHECKPOINT VERIFIED:","REPLACEMENT BUDGET VERIFIED:","RAIL PASSED:","COMBAT ODDS VERIFIED:","ODDS CAP SAFETY:"):
+        found=[x for x in report if x.startswith(k)]
+        if found:evidence.say("NATIVE EVIDENCE: "+found[0])
+    evidence.say("NEXT START CHECKPOINT: "+str(target)+" SHA-256 "+sha+"; prior verified campaigns unchanged="+str(len(archives)))
+    evidence.say("BOUNDED TEST: paused safely at start of Turn 5; no full-campaign test.")
+    return 0 if test_pass else 1
+
 def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     tests=evidence.tests
     old=verify_old_game(base,tests)
@@ -820,6 +855,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             record(path,state,player_pid=None,player_source=None,last_event="previous saved Player retired")
         if night2_scope(run,state) and state["completed_stage"]==NIGHT2_TURN:
             return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
+        if night3_scope(run,state) and state["completed_stage"]==NIGHT3_TURN:
+            return night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         while state["completed_stage"]<7:
             turn=state["completed_stage"]+1
             source=source_for(run,turn-1);sha=state["sha256"]
@@ -894,6 +931,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 return 0 if test_pass else 1
             if night2_scope(run,state) and turn==NIGHT2_TURN:
                 return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
+            if night3_scope(run,state) and turn==NIGHT3_TURN:
+                return night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         source=source_for(run,7);sha=state["sha256"]
         system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,7,sha,"Soviet movement")
         report=reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,7,sha)

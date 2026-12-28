@@ -6,7 +6,7 @@ from pathlib import Path
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
 SETUP_SHA="f7514ac648ddd52b81eaa69abf1ef41a88788752db0bb89255214057ce855a86"
 PRIOR_FINAL_SHA="f6ea4ecdea782b94d8b09093af9dbba2107fe1b01598c76ad5eb696b02430c7d"
-JAR_SHA="f1f6d43da292da1301d07bf998391c31111903936f5373d3bf388acf2ebdebad"
+JAR_SHA="17064149ab23d14022a0fc52ad6758e145bb68ede6d7510942122d697ba0b55a"
 CAMPAIGN_PREFIX="BattleForMoscow_Autonomous_"
 FIRST_FINAL_SHA="d92d0fdfadfd47e1ae400768e74dbf025f242afcf44ffe55f6870867082fc24f"
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -807,6 +807,45 @@ def night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
     evidence.say("BOUNDED TEST: paused safely at start of Turn 5; no full-campaign test.")
     return 0 if test_pass else 1
 
+NIGHT4_TURN=5
+def night4_scope(run,state):
+    return run.name==campaign_name(6) and state.get("night3_test_passed") is True
+
+def night4_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives):
+    t=NIGHT4_TURN
+    require(state["completed_stage"]==state["apply_started_stage"]==t,"Night 4 pause has no committed test turn")
+    target=source_for(run,t);sha=state["sha256"]
+    system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,target,t+1,sha,START_PHASE)
+    reload_check(base,recovery,evidence,system,player,jar,target,run,state,path,t+1,sha)
+    verify_archives(base,parent,recovery,archives)
+    retire_owned(system,player,target)
+    report=(target.parent/"report.txt").read_text().splitlines()
+    stats=state["turns"][-1]["stats"]
+    count=lambda k:sum(x.startswith(k) for x in report)
+    total=lambda k:int(re.search(k+r"=(\d+)",stats)[1])
+    checks={
+        "German_movement_policy":all(count("STRATEGY MOVEMENT: "+phase+";")==1 for phase in (PHASES[1],PHASES[3])),
+        "Soviet_movement_policy":all(count("STRATEGY MOVEMENT: "+phase+";")==1 for phase in (PHASES[5],PHASES[7])),
+        "both_combat_plans":all(count("STRATEGY COMBAT: "+phase+";")==1 for phase in (PHASES[2],PHASES[6])),
+        "strategic_moves_and_legal_routes":count("STRATEGY MOVE:")==count("MOVEMENT RULE VERIFIED:")==total("moves"),
+        "strategic_replacements_and_budgets":count("STRATEGY REPLACEMENT:")==total("reinforcements") and count("REPLACEMENT BUDGET VERIFIED:")==2,
+        "ranked_attacks_and_native_odds":count("STRATEGY ATTACK:")==count("COMBAT ODDS VERIFIED:")==total("combats"),
+        "garrison_hold_checks":count("STRATEGY HOLD VERIFIED:")==4,
+    }
+    test_pass=all(checks.values())
+    counts={k:count(k) for k in ("STRATEGY MOVEMENT:","STRATEGY MOVE:","STRATEGY HOLD VERIFIED:","STRATEGY COMBAT:","STRATEGY ATTACK:","STRATEGY REPLACEMENT:","CITY CONTROL:","COMBAT ODDS VERIFIED:")}
+    record(path,state,status="paused",player_pid=None,player_source=None,night4_test_passed=test_pass,
+        night4_live_checks=checks,night4_live_counts=counts,last_event="Night 4 bounded strategy test saved and reload verified; paused at Turn 6")
+    evidence.say("NIGHT 4 LIVE TEST: "+("PASSED" if test_pass else "INCOMPLETE")+"; "+stats)
+    evidence.say("STRATEGY CHECKS: "+json.dumps(checks,sort_keys=True))
+    evidence.say("LIVE POLICY COUNTS: "+json.dumps(counts,sort_keys=True))
+    for line in report:
+        if line.startswith(("STRATEGY MOVEMENT:","STRATEGY COMBAT:","STRATEGY HOLD VERIFIED:","STRATEGY ATTACK:")):
+            evidence.say("NATIVE EVIDENCE: "+line)
+    evidence.say("NEXT START CHECKPOINT: "+str(target)+" SHA-256 "+sha+"; prior verified campaigns unchanged="+str(len(archives)))
+    evidence.say("BOUNDED TEST: paused safely at start of Turn 6; no full-campaign test.")
+    return 0 if test_pass else 1
+
 def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     tests=evidence.tests
     old=verify_old_game(base,tests)
@@ -826,6 +865,11 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     require(not parent.is_symlink(),"Unsafe campaign directory")
     parent.mkdir(mode=0o700,exist_ok=True)
     (run,path,state),archives,new_game=select_run(base,parent,recovery)
+    # Release 023 deliberately cannot launch a new campaign or advance beyond
+    # the Night 4 acceptance boundary, even if triggered twice. Night 5 will
+    # explicitly lift this bounded test guard.
+    require(not new_game and night4_scope(run,state) and state["completed_stage"] in (NIGHT4_TURN-1,NIGHT4_TURN),
+        "Night 4 requires exact Campaign006 verified Turn 5 entry or completed bounded checkpoint")
     started=time.monotonic()
     if new_game:
         path,state=create_new(base,module,run)
@@ -857,6 +901,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         if night3_scope(run,state) and state["completed_stage"]==NIGHT3_TURN:
             return night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
+        if night4_scope(run,state) and state["completed_stage"]==NIGHT4_TURN:
+            return night4_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         while state["completed_stage"]<7:
             turn=state["completed_stage"]+1
             source=source_for(run,turn-1);sha=state["sha256"]
@@ -933,6 +979,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
             if night3_scope(run,state) and turn==NIGHT3_TURN:
                 return night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
+            if night4_scope(run,state) and turn==NIGHT4_TURN:
+                return night4_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         source=source_for(run,7);sha=state["sha256"]
         system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,7,sha,"Soviet movement")
         report=reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,7,sha)

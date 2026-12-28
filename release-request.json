@@ -1,16 +1,16 @@
 {
-  "release": "battle-for-moscow-shutdown-recovery-020",
+  "release": "battle-for-moscow-shutdown-recovery-021",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "6b9de6b87a6887e104d98fa53e4e95b0479bbb6ebe60f9cf90d0496764959639",
-      "sha256": "0a82b9ec3b13db561fc0aeb6a202f5a0b0aa1a9dc31c3984935be2c79805bf36",
+      "before": "0a82b9ec3b13db561fc0aeb6a202f5a0b0aa1a9dc31c3984935be2c79805bf36",
+      "sha256": "0390812159e52fb779e2d8aa70b760b0d3ab5a1e24d4a562ab489a87be680efc",
       "encoding": "raw"
     },
     {
       "path": "Remote/AthenaNextTurn.jar",
-      "before": "1751c6f0de1400d95f2583ca5371ccaf22f28fe110237d06b494503baa019478",
-      "sha256": "9cdd3747ad1cdb4fdb93c5346f7d87117eef1079f8a5e7f7f4e6305706595fc4",
+      "before": "9cdd3747ad1cdb4fdb93c5346f7d87117eef1079f8a5e7f7f4e6305706595fc4",
+      "sha256": "9cf62f755838f322d80c8bfeb473aad0e57e207ab408a4a7671d49b60f281f1f",
       "encoding": "base64"
     }
   ]

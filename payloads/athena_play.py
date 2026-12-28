@@ -256,6 +256,42 @@ def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn
     require(any(x.startswith(expected) for x in text.splitlines()),"Native receipt missing")
     if mode!="apply":require(not dest.exists() and not any(x.startswith("ACTION START:") for x in text.splitlines()),"Read-only operation changed board")
     return dest,text
+def wait_native_ready(base,recovery,evidence,system,player,source,run,turn,phase,sha):
+    probes=Path(tempfile.mkdtemp(prefix=f"ready_t{turn}_",dir=run))
+    try:system.wait_ready(player,source,str(turn),phase,sha,probes)
+    except Exception as exc:
+        # Native Turn 1 can begin in panzer movement under the historical setup.
+        require(turn==1 and phase==START_PHASE and "Unexpected native turn/phase: 1 German panzer movement" in str(exc),str(exc))
+        probes=Path(tempfile.mkdtemp(prefix="ready_t1_panzer_",dir=run))
+        system.wait_ready(player,source,"1","German panzer movement",sha,probes)
+
+def read_only_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha,run,phase):
+    require(mode in ("dry-run","verify-final"),"Read-only modal retry cannot apply gameplay")
+    try:return native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha)
+    except RuntimeError:
+        report=folder/"report.txt"
+        if not report.is_file() or report.is_symlink():raise
+        lines=report.read_text(errors="strict").splitlines()
+        stops=[x for x in lines if x.startswith("STOP:")]
+        # This is the specific late-dialog race observed on Night 4, not
+        # a generic assertion handler. Only the existing native probe may
+        # identify and dismiss an exact known optional startup prompt.
+        if stops!=["STOP: java.lang.IllegalStateException: A modal VASSAL dialog is open"]:raise
+        if any(x.startswith(("ACTION START:","ROLL INTENT:","NATIVE RESULT:","SAVE PASSED:","PHASE CHECKPOINT:","BATTLE CHECKPOINT:")) for x in lines):raise
+        dest=folder/(targetname(turn) if mode=="dry-run" else "Verification_Only.vsav")
+        require(not dest.exists() and not dest.is_symlink() and base.digest(source)==sha and
+            system.players()==[player.pid] and not folder.is_symlink(),"Unsafe modal retry; preserve board")
+        system.check_command(player.pid,source)
+        archive=folder.with_name(folder.name+"-late-modal-"+secrets.token_hex(6))
+        require(not archive.exists(),"Modal evidence archive exists")
+        folder.rename(archive)
+        evidence.say("READ-ONLY MODAL RETRY: re-probing exact private checkpoint before "+mode+"; no gameplay or dice replay")
+        wait_native_ready(base,recovery,evidence,system,player,source,run,turn,phase,sha)
+        # Exactly one retry. Any unknown prompt or second failure stops.
+        result=native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha)
+        evidence.say("READ-ONLY MODAL RECOVERY PASSED: "+mode+"; prior failed read-only receipt preserved")
+        return result
+
 def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,phase):
     module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
     system=scoped_reload_system(base,recovery,evidence,source);system.environment()
@@ -330,14 +366,7 @@ def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,ph
         record(path,state,player_pid=None,player_source=None,launch_intent={"source":str(source),"sha256":sha})
         folder=Path(tempfile.mkdtemp(prefix="launch_",dir=run));player=system.launch(module,source,folder/"player.log")
         record(path,state,player_pid=player.pid,player_source=str(source),player_profile="isolated",launch_intent=None,last_event="loading campaign checkpoint")
-    probes=Path(tempfile.mkdtemp(prefix=f"ready_t{turn}_",dir=run))
-    try:system.wait_ready(player,source,str(turn),phase,sha,probes)
-    except Exception as exc:
-        # Scenario may use either native legal starting tracker label; never
-        # ignore other exceptions or change a phase during this read-only check.
-        require(turn==1 and phase==START_PHASE and "Unexpected native turn/phase: 1 German panzer movement" in str(exc),str(exc))
-        probes=Path(tempfile.mkdtemp(prefix="ready_t1_panzer_",dir=run))
-        system.wait_ready(player,source,"1","German panzer movement",sha,probes)
+    wait_native_ready(base,recovery,evidence,system,player,source,run,turn,phase,sha)
     return system,player
 def retire_owned(system,player,source):
     system.check_command(player.pid,source)
@@ -345,7 +374,8 @@ def retire_owned(system,player,source):
     require(player.pid not in system.players(),"Managed Player did not retire")
 def reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,turn,sha):
     folder=Path(tempfile.mkdtemp(prefix="verify_",dir=run))/"native"
-    _,text=native_call(base,recovery,evidence,system,player,jar,source,folder,"verify-final",turn,sha)
+    phase="Soviet movement" if source.name==FINAL else START_PHASE
+    _,text=read_only_call(base,recovery,evidence,system,player,jar,source,folder,"verify-final",turn,sha,run,phase)
     board=receipt_line(text,"CAMPAIGN RELOAD BOARD SHA-256: ",r"[0-9a-f]{64}")
     actual=receipt_line(text,"MOSCOW RELOAD OCCUPANT: ",r"German|Soviet|none")
     last=state["turns"][-1]
@@ -865,11 +895,12 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     require(not parent.is_symlink(),"Unsafe campaign directory")
     parent.mkdir(mode=0o700,exist_ok=True)
     (run,path,state),archives,new_game=select_run(base,parent,recovery)
-    # Release 023 deliberately cannot launch a new campaign or advance beyond
-    # the Night 4 acceptance boundary, even if triggered twice. Night 5 will
-    # explicitly lift this bounded test guard.
-    require(not new_game and night4_scope(run,state) and state["completed_stage"] in (NIGHT4_TURN-1,NIGHT4_TURN),
-        "Night 4 requires exact Campaign006 verified Turn 5 entry or completed bounded checkpoint")
+    # Night 5 lifts the temporary stop only for the completed Night 4
+    # checkpoint. Thereafter each authorized invocation selects one new
+    # campaign, never modifies a passed campaign, and completes at most one.
+    if run.name==campaign_name(6):
+        require(not new_game and state.get("night4_test_passed") is True and state["completed_stage"]>=NIGHT4_TURN,
+            "Night 5 requires the verified Night 4 checkpoint before continuing Campaign006")
     started=time.monotonic()
     if new_game:
         path,state=create_new(base,module,run)
@@ -901,8 +932,6 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         if night3_scope(run,state) and state["completed_stage"]==NIGHT3_TURN:
             return night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
-        if night4_scope(run,state) and state["completed_stage"]==NIGHT4_TURN:
-            return night4_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         while state["completed_stage"]<7:
             turn=state["completed_stage"]+1
             source=source_for(run,turn-1);sha=state["sha256"]
@@ -916,7 +945,7 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 stage.rename(run/(stage.name+"-preflight-"+next(tempfile._get_candidate_names())))
             stage.mkdir()
             atomic_text(stage/"phase-context.txt",f"{index}\n{board}\n{stats}\n{owners}\n"+battle_context(prefix))
-            native_call(base,recovery,evidence,system,player,jar,loaded,stage/"dry-run","dry-run",turn,h)
+            read_only_call(base,recovery,evidence,system,player,jar,loaded,stage/"dry-run","dry-run",turn,h,run,PHASES[index])
             intent={"version":2,"turn":turn,"source":str(source),"source_sha256":sha,"loaded":str(loaded),"loaded_sha256":h,
                 "pid":player.pid,"controller_sha256":controller_sha,"native_sha256":JAR_SHA,
                 "preflight_sha256":sha_file(base,stage/"dry-run/report.txt"),"context_sha256":sha_file(base,stage/"phase-context.txt")}
@@ -979,8 +1008,6 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
             if night3_scope(run,state) and turn==NIGHT3_TURN:
                 return night3_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
-            if night4_scope(run,state) and turn==NIGHT4_TURN:
-                return night4_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         source=source_for(run,7);sha=state["sha256"]
         system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,7,sha,"Soviet movement")
         report=reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,7,sha)

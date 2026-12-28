@@ -6,7 +6,7 @@ from pathlib import Path
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
 SETUP_SHA="f7514ac648ddd52b81eaa69abf1ef41a88788752db0bb89255214057ce855a86"
 PRIOR_FINAL_SHA="f6ea4ecdea782b94d8b09093af9dbba2107fe1b01598c76ad5eb696b02430c7d"
-JAR_SHA="9cdd3747ad1cdb4fdb93c5346f7d87117eef1079f8a5e7f7f4e6305706595fc4"
+JAR_SHA="9cf62f755838f322d80c8bfeb473aad0e57e207ab408a4a7671d49b60f281f1f"
 CAMPAIGN_PREFIX="BattleForMoscow_Autonomous_"
 FIRST_FINAL_SHA="d92d0fdfadfd47e1ae400768e74dbf025f242afcf44ffe55f6870867082fc24f"
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -738,18 +738,22 @@ def recover_phase(base,recovery,evidence,run,path,state):
         (f"; battle {pr['battle']['ordinal']} saved {pr['battle']['kind']} result={pr['battle']['result']} die={pr['battle']['die']}" if pr and pr.get("battle") else "")+"; no completed combat replayed.")
 
 
+# The first bounded Turn 2 attempt verified its save but missed the fault
+# due to a fixture filename mismatch. Preserve that save. Test only Turn 3.
+NIGHT2_TURN=3
 def night2_scope(run,state):
     return run.name==campaign_name(6) and state.get("night1_test_passed") is True and state.get("night2_test_passed") is not True
 
 def night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives):
-    """Only after the bounded Turn 2 test; reload and pause before Turn 3."""
-    require(state["completed_stage"]==state["apply_started_stage"]==2,"Night 2 pause has no committed Turn 2")
-    target=source_for(run,2);sha=state["sha256"]
-    system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,target,3,sha,START_PHASE)
-    reload_check(base,recovery,evidence,system,player,jar,target,run,state,path,3,sha)
+    """After one bounded test turn, reload and pause without playing further."""
+    t=NIGHT2_TURN
+    require(state["completed_stage"]==state["apply_started_stage"]==t,"Night 2 pause has no committed test turn")
+    target=source_for(run,t);sha=state["sha256"]
+    system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,target,t+1,sha,START_PHASE)
+    reload_check(base,recovery,evidence,system,player,jar,target,run,state,path,t+1,sha)
     verify_archives(base,parent,recovery,archives)
     retire_owned(system,player,target)
-    events=[e for e in state.get("recovery_events",[]) if e.get("turn")==2]
+    events=[e for e in state.get("recovery_events",[]) if e.get("turn")==t]
     report=(target.parent/"report.txt").read_text()
     rolls=sum(l.startswith("NATIVE RESULT:") for l in report.splitlines())
     reuse=sum(l.startswith("BATTLE RESULT REUSED:") for l in report.splitlines())
@@ -760,12 +764,12 @@ def night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         and prior.get("pid")!=os.getpid() and prior.get("sha256")==sha and reuse==1
         and rolls==int(re.search(r"native rolls=(\d+)",recorded)[1]))
     record(path,state,status="paused",player_pid=None,player_source=None,night2_test_passed=test_pass,
-        last_event="Night 2 targeted restart test saved and reload verified; paused at Turn 3")
+        last_event="Night 2 targeted restart test saved and reload verified; paused at Turn "+str(t+1))
     evidence.say("NIGHT 2 LIVE TEST: "+("PASSED" if test_pass else "INCOMPLETE")+"; "+recorded)
     evidence.say("RESTART PROOF: previous controller PID="+str(prior.get("pid"))+" current PID="+str(os.getpid())+"; recovered native results="+str(reuse)+"; unique native dice records="+str(rolls))
     evidence.say("RECOVERY RECEIPTS: "+json.dumps(events,sort_keys=True))
     evidence.say("NEXT START CHECKPOINT: "+str(target)+" SHA-256 "+sha+"; prior verified campaigns unchanged="+str(len(archives)))
-    evidence.say("BOUNDED TEST: paused safely at start of Turn 3; no full-campaign test.")
+    evidence.say("BOUNDED TEST: paused safely at start of Turn "+str(t+1)+"; no full-campaign test.")
     return 0 if test_pass else 1
 
 def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
@@ -814,7 +818,7 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             if prior in oldsystem.all_players():
                 oldplayer=oldsystem.adopt(prior);retire_owned(oldsystem,oldplayer,oldsource)
             record(path,state,player_pid=None,player_source=None,last_event="previous saved Player retired")
-        if night2_scope(run,state) and state["completed_stage"]==2:
+        if night2_scope(run,state) and state["completed_stage"]==NIGHT2_TURN:
             return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         while state["completed_stage"]<7:
             turn=state["completed_stage"]+1
@@ -838,7 +842,7 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             if run.name==campaign_name(6) and turn==1:
                 retry=state.get("phase_retry_counts",{}).get("1",0)
                 inject={0:"outcome",1:"commit"}.get(retry,False)
-            if night2_scope(run,state) and turn==2 and state.get("phase_retry_counts",{}).get("2",0)==0:
+            if night2_scope(run,state) and turn==NIGHT2_TURN and state.get("phase_retry_counts",{}).get(str(turn),0)==0:
                 inject="hard-player"
             try:
                 dest,text=native_call(base,recovery,evidence,system,player,jar,loaded,stage/"apply","apply",turn,h,inject=inject)
@@ -847,17 +851,17 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 continue
             text=merge_prefix(base,stage,prefix)
             newsha=base.validated_checkpoint(dest,marker(turn))
-            if night2_scope(run,state) and turn==2 and not state.get("night2_controller_exit"):
+            if night2_scope(run,state) and turn==NIGHT2_TURN and not state.get("night2_controller_exit"):
                 # A genuine controller-process exit after the native save,
                 # but before advancing the journal. A new authorized remote
                 # invocation must salvage and independently reload this save.
                 # No other process is terminated here.
                 process_result(turn,text,newsha,state)
-                event=any(e.get("turn")==2 and e.get("recovered_ready_receipt") is True for e in state.get("recovery_events",[]))
+                event=any(e.get("turn")==turn and e.get("recovered_ready_receipt") is True for e in state.get("recovery_events",[]))
                 if event:
                     record(path,state,night2_controller_exit={"pid":os.getpid(),"sha256":newsha,"utc":now()},
                         last_event="Night 2 controlled controller exit after verified native save before journal commit")
-                    evidence.say("FAULT TEST: controller exiting before Turn 2 journal commit; native saved hash="+newsha)
+                    evidence.say("FAULT TEST: controller exiting before Turn "+str(turn)+" journal commit; native saved hash="+newsha)
                     os._exit(75)
             result=commit_turn(base,path,state,turn,source,sha,dest,text,newsha)
             owner=state["owner"]
@@ -888,7 +892,7 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 evidence.say("NEXT START CHECKPOINT: "+str(target)+" SHA-256 "+newsha+"; prior verified campaigns unchanged="+str(len(archives)))
                 evidence.say("BOUNDED TEST: paused safely at start of Turn 2; no full-campaign test.")
                 return 0 if test_pass else 1
-            if night2_scope(run,state) and turn==2:
+            if night2_scope(run,state) and turn==NIGHT2_TURN:
                 return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         source=source_for(run,7);sha=state["sha256"]
         system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,7,sha,"Soviet movement")

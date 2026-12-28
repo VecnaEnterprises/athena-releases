@@ -6,7 +6,7 @@ from pathlib import Path
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
 SETUP_SHA="f7514ac648ddd52b81eaa69abf1ef41a88788752db0bb89255214057ce855a86"
 PRIOR_FINAL_SHA="f6ea4ecdea782b94d8b09093af9dbba2107fe1b01598c76ad5eb696b02430c7d"
-JAR_SHA="1751c6f0de1400d95f2583ca5371ccaf22f28fe110237d06b494503baa019478"
+JAR_SHA="9cdd3747ad1cdb4fdb93c5346f7d87117eef1079f8a5e7f7f4e6305706595fc4"
 CAMPAIGN_PREFIX="BattleForMoscow_Autonomous_"
 FIRST_FINAL_SHA="d92d0fdfadfd47e1ae400768e74dbf025f242afcf44ffe55f6870867082fc24f"
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -221,7 +221,7 @@ def check_history(base,run,state,allow_pending=False):
 def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha,inject=False):
     folder.mkdir()
     if inject:
-        require(inject in ("outcome","commit"),"Unknown bounded fault test")
+        require(inject in ("outcome","commit","hard-player"),"Unknown bounded fault test")
         (folder/("test-battle-"+inject+"-interruption")).touch(exist_ok=False)
     require(system.players()==[player.pid] and base.digest(source)==sha and base.digest(jar)==JAR_SHA,"Native attach integrity guard failed")
     system.check_command(player.pid,source)
@@ -236,9 +236,16 @@ def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn
     if mode=="apply" and not any(x.startswith("STOP:") for x in text.splitlines()):
         faults={"outcome":"INJECTED INTERRUPTION: verified native loss before individual battle commit",
                 "commit":"INJECTED INTERRUPTION: verified individual battle committed"}
-        if inject and faults[inject] in text:
+        if inject in faults and faults[inject] in text:
             evidence.say("FAULT TEST: "+faults[inject].split(": ",1)[1])
             raise InterruptedApply("Controlled individual battle interruption")
+        if not system.players():
+            # Actual process exit, not a simulated return. No further native
+            # actions until the journal and any ready receipt are checked.
+            evidence.say("PLAYER EXIT DETECTED: isolated PID "+str(player.pid)+"; native client exit="+str(r.returncode))
+            if inject=="hard-player":
+                evidence.say("FAULT TEST: private native Player terminated before combat transcript commit")
+            raise InterruptedApply("Managed native Player exited unexpectedly")
         if r.returncode:raise InterruptedApply("Native client ended without a complete receipt")
     if r.returncode or any(x.startswith("STOP:") for x in text.splitlines()):
         for line in [x for x in text.splitlines() if x.startswith(("ACTION START:","PHASE PASSED:","STOP:","PREFLIGHT","WEATHER PREFLIGHT"))][-12:]:
@@ -293,13 +300,36 @@ def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,ph
                 system=scoped_reload_system(base,recovery,evidence,source);system.environment()
                 system.auto_session_log_prompt=True;system.auto_fresh_setup=True
                 active=system.all_players()
+    launch=state.get("launch_intent")
+    if launch is not None:
+        require(launch=={"source":str(source),"sha256":sha} and
+            state.get("apply_intent") is None and base.digest(source)==sha,"Incomplete Player launch context changed")
+        require(prior is None,"Ambiguous committed Player launch")
+        matches=[]
+        # Exact command and private home, not merely process name/PID.
+        # A conflicting process with the same source is left untouched.
+        for pid in active:
+            try:system.check_command(pid,source)
+            except Exception:continue
+            # Same launch source but ownership not proven is ambiguous;
+            # never start another private Player alongside it.
+            system.check_private(pid,source)
+            matches.append(pid)
+        require(len(matches)<=1,"Multiple exact private Players after interrupted launch; no action")
+        if matches:
+            prior=matches[0];prior_source=str(source)
+            record(path,state,player_pid=prior,player_source=prior_source,player_profile="isolated",launch_intent=None)
+            evidence.say("LAUNCH RECOVERY: adopted exact isolated Player "+str(prior)+" after interrupted launch")
+            active=system.all_players()
     if type(prior) is int and prior in active:
         require(prior_source==str(source),"Recorded managed Player holds a different checkpoint; no gameplay")
         player=system.adopt(prior)
     else:
         if active:evidence.say("Preserving unrelated VASSAL Players: "+",".join(map(str,active)))
+        # Durable launch intent precedes spawning the process.
+        record(path,state,player_pid=None,player_source=None,launch_intent={"source":str(source),"sha256":sha})
         folder=Path(tempfile.mkdtemp(prefix="launch_",dir=run));player=system.launch(module,source,folder/"player.log")
-        record(path,state,player_pid=player.pid,player_source=str(source),player_profile="isolated",last_event="loading campaign checkpoint")
+        record(path,state,player_pid=player.pid,player_source=str(source),player_profile="isolated",launch_intent=None,last_event="loading campaign checkpoint")
     probes=Path(tempfile.mkdtemp(prefix=f"ready_t{turn}_",dir=run))
     try:system.wait_ready(player,source,str(turn),phase,sha,probes)
     except Exception as exc:
@@ -537,6 +567,39 @@ def merge_prefix(base,stage,prefix):
     else:require(raw.read_text()==text,"Raw resume report changed")
     atomic_text(report,prefix+text)
     return prefix+text
+def recover_ready_receipt(base,stage,turn,text):
+    """Recover a single atomic ready record at the end of the raw transcript.
+    Do not rewrite the interrupted report. Archive the exact recovered prefix
+    and let the existing receipt parser verify all counters and sequence.
+    A missing/partial ZIP or merely a logged die remains a safe stop.
+    """
+    folder=stage/"apply"
+    if not folder.is_dir():return text
+    ready=sorted(folder.glob("battle??-??-?/receipt.ready"))
+    require(len(ready)<=76,"Too many combat recovery receipts")
+    missing=[]
+    existing=set(text.splitlines() if text.endswith("\n") else text.splitlines()[:-1])
+    for f in ready:
+        require(f.is_file() and not f.is_symlink() and not f.parent.is_symlink(),"Unsafe combat recovery receipt")
+        data=f.read_text(encoding="utf-8")
+        v=data.splitlines()
+        require(len(v)==2 and data.endswith("\n") and re.fullmatch("REPORT SHA-256: "+HEX64,v[0]),"Invalid combat recovery receipt")
+        m=BATTLE_RE.fullmatch(v[1])
+        require(m is not None and receipt_save(stage,turn,m).parent==f.parent,"Recovery receipt in wrong folder")
+        if v[1] not in existing:missing.append((v,m))
+    if not missing:return text
+    require(len(missing)==1,"Multiple missing combat receipts")
+    v,m=missing[0]
+    # A power loss can leave the ordinary append truncated. Only trim an
+    # exact partial prefix of the missing line, never unrelated actions.
+    head,tail=text,""
+    if not text.endswith("\n"):
+        i=text.rfind("\n")+1;head,tail=text[:i],text[i:]
+    require(v[1].startswith(tail) and hashlib.sha256(head.encode("utf-8")).hexdigest()==v[0].split()[-1],
+        "Recovery receipt does not bind exact native transcript tail")
+    verify_zip(base,receipt_save(stage,turn,m),m[4])
+    return head+"RECOVERED DURABLE RECEIPT: "+m[1]+" "+m[2]+" "+m[3]+"\n"+v[1]+"\n"
+
 def phase_decision(base,run,state):
     c,origin,sha=check_history(base,run,state,allow_pending=True);turn=c+1
     require(turn<=7 and state.get("apply_started_stage")==turn,"Invalid pending turn")
@@ -560,8 +623,10 @@ def phase_decision(base,run,state):
     text=report.read_text() if report.exists() else ""
     if prefix and text.startswith(prefix):text=text[len(prefix):]
     require(not text or text.startswith("ATHENA CAMPAIGN apply "),"Unexpected native phase report")
+    # Native assertions always win over secondary recovery evidence.
+    require(not any(x.startswith("STOP:") for x in text.splitlines()),"Native rule assertion failed; preserve for diagnosis")
+    text=recover_ready_receipt(base,stage,turn,text)
     lines=text.splitlines(keepends=True)
-    require(not any(x.startswith("STOP:") for x in lines),"Native rule assertion failed; preserve for diagnosis")
     if any(x.startswith(marker(turn)+"; ") for x in lines):
         require(plan is None,"Complete save after rollback planned")
         return "salvage",stage,origin,sha,loaded,turn,None,prefix
@@ -664,13 +729,44 @@ def recover_phase(base,recovery,evidence,run,path,state):
     counts=dict(counts);counts[str(turn)]=counts.get(str(turn),0)+1
     pr=plan["resume"]
     record(path,state,apply_started_stage=turn-1,apply_intent=None,phase_resume=pr,phase_rollback=None,player_pid=None,player_source=None,
-        phase_retry_counts=counts,recovery_events=state.get("recovery_events",[])+[{"turn":turn,"kind":("resumed_verified_battle_result" if pr["battle"]["kind"]=="R" else "resumed_committed_battle") if pr and pr.get("battle") else ("resumed_verified_phase" if pr else "rolled_back_before_roll"),"phase":PHASES[pr["index"]] if pr else PHASES[0],"archive":archive.name,"utc":now(),**({"battle":pr["battle"]["ordinal"],"result":pr["battle"]["result"],"die":pr["battle"]["die"]} if pr and pr.get("battle") else {})}],
+        phase_retry_counts=counts,recovery_events=state.get("recovery_events",[])+[{"turn":turn,"kind":("resumed_verified_battle_result" if pr["battle"]["kind"]=="R" else "resumed_committed_battle") if pr and pr.get("battle") else ("resumed_verified_phase" if pr else "rolled_back_before_roll"),"phase":PHASES[pr["index"]] if pr else PHASES[0],"archive":archive.name,"utc":now(),**({"battle":pr["battle"]["ordinal"],"result":pr["battle"]["result"],"die":pr["battle"]["die"],
+            "recovered_ready_receipt":("RECOVERED DURABLE RECEIPT: "+str(pr["index"])+" "+str(pr["battle"]["ordinal"])+" "+pr["battle"]["kind"]) in (run/pr["archive"]/"resume-prefix.txt").read_text().splitlines()} if pr and pr.get("battle") else {})}],
         last_event="interrupted phase archived; verified source ready")
     # Revalidate the just-archived recovery lineage before allowing a new Player.
     resume_details(base,run,state,turn,origin,sha)
     evidence.say("RECOVERY PASSED: Turn "+str(turn)+" resuming "+(PHASES[pr["index"]] if pr else PHASES[0])+
         (f"; battle {pr['battle']['ordinal']} saved {pr['battle']['kind']} result={pr['battle']['result']} die={pr['battle']['die']}" if pr and pr.get("battle") else "")+"; no completed combat replayed.")
 
+
+def night2_scope(run,state):
+    return run.name==campaign_name(6) and state.get("night1_test_passed") is True and state.get("night2_test_passed") is not True
+
+def night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives):
+    """Only after the bounded Turn 2 test; reload and pause before Turn 3."""
+    require(state["completed_stage"]==state["apply_started_stage"]==2,"Night 2 pause has no committed Turn 2")
+    target=source_for(run,2);sha=state["sha256"]
+    system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,target,3,sha,START_PHASE)
+    reload_check(base,recovery,evidence,system,player,jar,target,run,state,path,3,sha)
+    verify_archives(base,parent,recovery,archives)
+    retire_owned(system,player,target)
+    events=[e for e in state.get("recovery_events",[]) if e.get("turn")==2]
+    report=(target.parent/"report.txt").read_text()
+    rolls=sum(l.startswith("NATIVE RESULT:") for l in report.splitlines())
+    reuse=sum(l.startswith("BATTLE RESULT REUSED:") for l in report.splitlines())
+    recorded=state["turns"][-1]["stats"]
+    prior=state.get("night2_controller_exit") or {}
+    test_pass=(any(e.get("kind")=="resumed_verified_battle_result" and e.get("recovered_ready_receipt") is True for e in events)
+        and any(e.get("kind")=="salvaged_complete_save" for e in events)
+        and prior.get("pid")!=os.getpid() and prior.get("sha256")==sha and reuse==1
+        and rolls==int(re.search(r"native rolls=(\d+)",recorded)[1]))
+    record(path,state,status="paused",player_pid=None,player_source=None,night2_test_passed=test_pass,
+        last_event="Night 2 targeted restart test saved and reload verified; paused at Turn 3")
+    evidence.say("NIGHT 2 LIVE TEST: "+("PASSED" if test_pass else "INCOMPLETE")+"; "+recorded)
+    evidence.say("RESTART PROOF: previous controller PID="+str(prior.get("pid"))+" current PID="+str(os.getpid())+"; recovered native results="+str(reuse)+"; unique native dice records="+str(rolls))
+    evidence.say("RECOVERY RECEIPTS: "+json.dumps(events,sort_keys=True))
+    evidence.say("NEXT START CHECKPOINT: "+str(target)+" SHA-256 "+sha+"; prior verified campaigns unchanged="+str(len(archives)))
+    evidence.say("BOUNDED TEST: paused safely at start of Turn 3; no full-campaign test.")
+    return 0 if test_pass else 1
 
 def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     tests=evidence.tests
@@ -718,6 +814,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             if prior in oldsystem.all_players():
                 oldplayer=oldsystem.adopt(prior);retire_owned(oldsystem,oldplayer,oldsource)
             record(path,state,player_pid=None,player_source=None,last_event="previous saved Player retired")
+        if night2_scope(run,state) and state["completed_stage"]==2:
+            return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         while state["completed_stage"]<7:
             turn=state["completed_stage"]+1
             source=source_for(run,turn-1);sha=state["sha256"]
@@ -740,6 +838,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
             if run.name==campaign_name(6) and turn==1:
                 retry=state.get("phase_retry_counts",{}).get("1",0)
                 inject={0:"outcome",1:"commit"}.get(retry,False)
+            if night2_scope(run,state) and turn==2 and state.get("phase_retry_counts",{}).get("2",0)==0:
+                inject="hard-player"
             try:
                 dest,text=native_call(base,recovery,evidence,system,player,jar,loaded,stage/"apply","apply",turn,h,inject=inject)
             except InterruptedApply:
@@ -747,6 +847,18 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 continue
             text=merge_prefix(base,stage,prefix)
             newsha=base.validated_checkpoint(dest,marker(turn))
+            if night2_scope(run,state) and turn==2 and not state.get("night2_controller_exit"):
+                # A genuine controller-process exit after the native save,
+                # but before advancing the journal. A new authorized remote
+                # invocation must salvage and independently reload this save.
+                # No other process is terminated here.
+                process_result(turn,text,newsha,state)
+                event=any(e.get("turn")==2 and e.get("recovered_ready_receipt") is True for e in state.get("recovery_events",[]))
+                if event:
+                    record(path,state,night2_controller_exit={"pid":os.getpid(),"sha256":newsha,"utc":now()},
+                        last_event="Night 2 controlled controller exit after verified native save before journal commit")
+                    evidence.say("FAULT TEST: controller exiting before Turn 2 journal commit; native saved hash="+newsha)
+                    os._exit(75)
             result=commit_turn(base,path,state,turn,source,sha,dest,text,newsha)
             owner=state["owner"]
             evidence.say("TURN "+str(turn)+" SAVED: "+result["stats"]+"; Moscow owner="+owner)
@@ -776,6 +888,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 evidence.say("NEXT START CHECKPOINT: "+str(target)+" SHA-256 "+newsha+"; prior verified campaigns unchanged="+str(len(archives)))
                 evidence.say("BOUNDED TEST: paused safely at start of Turn 2; no full-campaign test.")
                 return 0 if test_pass else 1
+            if night2_scope(run,state) and turn==2:
+                return night2_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
         source=source_for(run,7);sha=state["sha256"]
         system,player=start_or_adopt(base,recovery,evidence,args,run,path,state,source,7,sha,"Soviet movement")
         report=reload_check(base,recovery,evidence,system,player,jar,source,run,state,path,7,sha)

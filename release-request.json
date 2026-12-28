@@ -1,17 +1,11 @@
 {
-  "release": "battle-for-moscow-strategic-intelligence-023",
+  "release": "battle-for-moscow-integrated-reliability-024",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "33621c66a533e374ee09a30d171f2af52561f012b7cfbd0a6c719f2d842f477a",
-      "sha256": "86913cba680500dc28ff396a55ee5f6982ff6abfd80fa1ddf75276896ec363dd",
+      "before": "86913cba680500dc28ff396a55ee5f6982ff6abfd80fa1ddf75276896ec363dd",
+      "sha256": "acafd72d513841bdeba35a5efb0e3e89355d124a6fa1ba7870d0e041a8ec9ef6",
       "encoding": "raw"
-    },
-    {
-      "path": "Remote/AthenaNextTurn.jar",
-      "before": "f1f6d43da292da1301d07bf998391c31111903936f5373d3bf388acf2ebdebad",
-      "sha256": "17064149ab23d14022a0fc52ad6758e145bb68ede6d7510942122d697ba0b55a",
-      "encoding": "base64"
     }
   ]
 }

@@ -1187,6 +1187,44 @@ def training_report(base,recovery,evidence,folder,run,availability):
             "report_sha256":base.digest(target),"local_ai":report["local_ai"]["status"],
             "native_rolls":facts["totals"]["native_rolls"],"elapsed_seconds":facts["elapsed_seconds"]}
 
+# Read-only comparison of the fixed overnight baseline; never rewrites archived
+# reports, saves, journals, or the evaluator's advisory.
+def strategy_baseline(args,evidence,base,recovery):
+    folder=training_dir(args.root)
+    batches=[]
+    for d in sorted(folder.iterdir()):
+        path=d/"batch.json"
+        if d.is_dir() and not d.is_symlink() and d.name.startswith("batch-") and path.is_file() and not path.is_symlink():
+            b=recovery.read_json(path)
+            if b.get("status")=="completed" and [r["campaign"] for r in b.get("completed",[])]==[campaign_name(i) for i in range(12,22)]:
+                batches.append(b)
+    require(len(batches)==1,"Expected exactly one verified overnight baseline")
+    rows=[]
+    for receipt in batches[0]["completed"]:
+        name=receipt["campaign"];run=args.root/"Campaigns"/name
+        path,state=journal_for(run,recovery);target=folder/(name+".json")
+        require(target.is_file() and not target.is_symlink() and base.digest(target)==receipt["report_sha256"],"Baseline report integrity differs")
+        report=recovery.read_json(target)
+        f=training_facts(base,run,state)
+        require(report["facts"]==f and report["journal_sha256"]==base.digest(path) and f["final_sha256"]==receipt["final_sha256"] and
+                f["native_controller_sha256"]==JAR_SHA and report["local_ai"]["status"]=="completed" and f["winner"]==receipt["winner"],
+                "Baseline verified evidence differs")
+        german_moves=[];german_attacks=[];objective=[];german_passes=[];german_objective_odds=[]
+        for i in range(1,8):
+            txt=(source_for(run,i).parent/"report.txt").read_text(encoding="utf-8")
+            german_moves.append(sum(1 for line in txt.splitlines() if line.startswith("STRATEGY MOVE: German ")))
+            attacks=re.findall(r"^STRATEGY ATTACK: German combat target=(\d+) odds=(\d+) score=-?\d+ attackers=\d+$",txt,re.M)
+            german_attacks.append(len(attacks))
+            objective.append(sum(h=="1103" for h,o in attacks))
+            german_objective_odds.extend(int(o) for h,o in attacks if h=="1103")
+            german_passes.append(sum(1 for line in txt.splitlines() if line.startswith("OPTIONAL PASS: no beneficial legal movement in German ")))
+        rows.append({"n":campaign_number(name),"winner":f["winner"],"moscow_control":"".join("G" if t["moscow_owner"]=="German" else "S" for t in f["turns"]),
+                     "cities":[t["german_controlled_cities"] for t in f["turns"]],"german_moves":german_moves,"german_attacks":german_attacks,
+                     "moscow_attacks":objective,"moscow_attack_odds":german_objective_odds,"german_movement_passes":german_passes,
+                     "rolls":f["totals"]["native_rolls"],"captures":f["moscow_control_events"]})
+    evidence.say("STRATEGY BASELINE: "+json.dumps(rows,separators=(",",":")))
+    return rows
+
 def training_inspection(args,evidence,base,recovery):
     folder=training_dir(args.root)
     if not folder.exists():
@@ -1210,8 +1248,11 @@ def training_inspection(args,evidence,base,recovery):
 def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     if args.inspect_only:
         status=execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof)
-        if status==0:training_inspection(args,evidence,base,recovery)
+        if status==0:
+            training_inspection(args,evidence,base,recovery)
+            strategy_baseline(args,evidence,base,recovery)
         return status
+    require(False,"Read-only Night 2 audit release; no gameplay authorized until strategy test")
     require(args.approved_remote_resume,"Training requires explicit authorized resume")
     root=args.root;parent=root/"Campaigns"
     # Check the exact prior verification before writing reports or playing.

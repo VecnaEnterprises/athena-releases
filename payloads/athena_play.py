@@ -1048,9 +1048,16 @@ def execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof):
         raise
 
 # Training wrapper: reuse the existing native engine and its exclusive locks.
-# The fixed remote invocation is limited to two campaigns. If a pending
-# campaign exists, the invocation may resume only that game, never start another.
+# Standard fresh invocations stay limited to two campaigns. The explicitly
+# authorized overnight trial starts only at fresh campaign 012. Pending
+# campaigns may resume only that game, never start another.
 TRAINING_BATCH_GAMES = 2
+OVERNIGHT_START = 12
+OVERNIGHT_GAMES = 10
+
+def training_limit(run,fresh):
+    if not fresh:return 1
+    return OVERNIGHT_GAMES if run.name==campaign_name(OVERNIGHT_START) else TRAINING_BATCH_GAMES
 TRAINING_MODEL = "llama3.2:3b"
 TRAINING_SCHEMA = 1
 
@@ -1215,7 +1222,10 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     evidence.say("LOCAL OLLAMA STATUS: "+json.dumps(availability,sort_keys=True))
     # Preserve old single-campaign recovery semantics; never chain a fresh game
     # to a resumed/paused campaign in the same invocation.
-    limit=TRAINING_BATCH_GAMES if fresh else 1
+    limit=training_limit(run,fresh)
+    if limit==OVERNIGHT_GAMES:
+        require(len(archives)==OVERNIGHT_START-1,"Overnight batch requires all eleven verified archives")
+        require(availability["status"]=="available","Overnight batch requires available local evaluator")
     batch=Path(tempfile.mkdtemp(prefix="batch-"+datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-",dir=folder))
     ledger=batch/"batch.json"
     batch_state={"schema":TRAINING_SCHEMA,"batch_id":batch.name,"created_utc":now(),"limit":limit,"status":"running","completed":[],"prior_verified":len(archives)}
@@ -1235,6 +1245,8 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 break
             (expected,_,_),previous,is_fresh=select_run(base,parent,recovery)
             if index>0:require(is_fresh,"Pending game found; no next training game")
+            if limit==OVERNIGHT_GAMES:
+                require(expected.name==campaign_name(OVERNIGHT_START+index),"Overnight campaign sequence changed")
             require(expected==run if index==0 else True,"Campaign selection changed")
             record(ledger,batch_state,current_campaign=expected.name)
             rc=execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof)

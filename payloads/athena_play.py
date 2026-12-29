@@ -7,7 +7,8 @@ from pathlib import Path
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
 SETUP_SHA="f7514ac648ddd52b81eaa69abf1ef41a88788752db0bb89255214057ce855a86"
 PRIOR_FINAL_SHA="f6ea4ecdea782b94d8b09093af9dbba2107fe1b01598c76ad5eb696b02430c7d"
-JAR_SHA="17064149ab23d14022a0fc52ad6758e145bb68ede6d7510942122d697ba0b55a"
+JAR_SHA="52bf9e9b6b562ec8925179586ed8c56c525a4e4193d868fcf8f4799997de5c8b"
+BASELINE_NATIVE_SHA="17064149ab23d14022a0fc52ad6758e145bb68ede6d7510942122d697ba0b55a"
 CAMPAIGN_PREFIX="BattleForMoscow_Autonomous_"
 FIRST_FINAL_SHA="d92d0fdfadfd47e1ae400768e74dbf025f242afcf44ffe55f6870867082fc24f"
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -1047,17 +1048,17 @@ def execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof):
         evidence.say("CAMPAIGN JOURNAL: "+str(path)+"; started="+str(state.get("apply_started_stage"))+" completed="+str(state.get("completed_stage")))
         raise
 
-# Training wrapper: reuse the existing native engine and its exclusive locks.
-# Standard fresh invocations stay limited to two campaigns. The explicitly
-# authorized overnight trial starts only at fresh campaign 012. Pending
-# campaigns may resume only that game, never start another.
-TRAINING_BATCH_GAMES = 2
-OVERNIGHT_START = 12
-OVERNIGHT_GAMES = 10
+# G2 trial only: 10 fresh games, IDs 022-031. Subsequent fresh campaigns
+# require explicit review and promotion or rollback; pending recovery resumes
+# only the existing trial game, with the exact same policy and driver.
+TRIAL_FIRST=22
+TRIAL_LAST=31
 
-def training_limit(run,fresh):
-    if not fresh:return 1
-    return OVERNIGHT_GAMES if run.name==campaign_name(OVERNIGHT_START) else TRAINING_BATCH_GAMES
+def training_limit(run,fresh,archives):
+    n=campaign_number(run.name)
+    require(n is not None and TRIAL_FIRST<=n<=TRIAL_LAST,"G2 candidate trial complete or outside its authorized range; review before playing")
+    require(set(archives)=={campaign_name(i) for i in range(1,n)},"G2 trial requires intact contiguous prior archives")
+    return TRIAL_LAST-n+1 if fresh else 1
 TRAINING_MODEL = "llama3.2:3b"
 TRAINING_SCHEMA = 1
 
@@ -1187,27 +1188,29 @@ def training_report(base,recovery,evidence,folder,run,availability):
             "report_sha256":base.digest(target),"local_ai":report["local_ai"]["status"],
             "native_rolls":facts["totals"]["native_rolls"],"elapsed_seconds":facts["elapsed_seconds"]}
 
-# Read-only comparison of the fixed overnight baseline; never rewrites archived
-# reports, saves, journals, or the evaluator's advisory.
-def strategy_baseline(args,evidence,base,recovery):
+def strategy_cohort(args,base,recovery,first,last,native_sha,complete_required):
     folder=training_dir(args.root)
-    batches=[]
+    receipts={}
     for d in sorted(folder.iterdir()):
         path=d/"batch.json"
         if d.is_dir() and not d.is_symlink() and d.name.startswith("batch-") and path.is_file() and not path.is_symlink():
-            b=recovery.read_json(path)
-            if b.get("status")=="completed" and [r["campaign"] for r in b.get("completed",[])]==[campaign_name(i) for i in range(12,22)]:
-                batches.append(b)
-    require(len(batches)==1,"Expected exactly one verified overnight baseline")
+            batch=recovery.read_json(path)
+            for receipt in batch.get("completed",[]):
+                n=campaign_number(receipt["campaign"])
+                if n is not None and first<=n<=last:
+                    require(n not in receipts,"Duplicate cohort receipt")
+                    receipts[n]=receipt
+    if complete_required:require(set(receipts)==set(range(first,last+1)),"Baseline cohort incomplete")
+    require(sorted(receipts)==list(range(first,first+len(receipts))),"Cohort receipts have gaps")
     rows=[]
-    for receipt in batches[0]["completed"]:
+    for n,receipt in sorted(receipts.items()):
         name=receipt["campaign"];run=args.root/"Campaigns"/name
         path,state=journal_for(run,recovery);target=folder/(name+".json")
         require(target.is_file() and not target.is_symlink() and base.digest(target)==receipt["report_sha256"],"Baseline report integrity differs")
         report=recovery.read_json(target)
         f=training_facts(base,run,state)
         require(report["facts"]==f and report["journal_sha256"]==base.digest(path) and f["final_sha256"]==receipt["final_sha256"] and
-                f["native_controller_sha256"]==JAR_SHA and report["local_ai"]["status"]=="completed" and f["winner"]==receipt["winner"],
+                f["native_controller_sha256"]==native_sha and (not complete_required or report["local_ai"]["status"]=="completed") and f["winner"]==receipt["winner"],
                 "Baseline verified evidence differs")
         german_moves=[];german_attacks=[];objective=[];german_passes=[];german_objective_odds=[]
         for i in range(1,8):
@@ -1221,9 +1224,32 @@ def strategy_baseline(args,evidence,base,recovery):
         rows.append({"n":campaign_number(name),"winner":f["winner"],"moscow_control":"".join("G" if t["moscow_owner"]=="German" else "S" for t in f["turns"]),
                      "cities":[t["german_controlled_cities"] for t in f["turns"]],"german_moves":german_moves,"german_attacks":german_attacks,
                      "moscow_attacks":objective,"moscow_attack_odds":german_objective_odds,"german_movement_passes":german_passes,
-                     "rolls":f["totals"]["native_rolls"],"captures":f["moscow_control_events"]})
-    evidence.say("STRATEGY BASELINE: "+json.dumps(rows,separators=(",",":")))
+                     "rolls":f["totals"]["native_rolls"],"captures":f["moscow_control_events"],"local_ai":report["local_ai"]["status"]})
     return rows
+
+
+def strategy_metrics(rows):
+    first=[next((i for i,count in enumerate(r["moscow_attacks"],1) if count),None) for r in rows]
+    captures=[next((c["turn"] for c in r["captures"] if c["side"]=="German"),None) for r in rows]
+    return {"games":len(rows),"german_wins":sum(r["winner"]=="German" for r in rows),
+            "games_with_objective_attack":sum(x is not None for x in first),
+            "games_with_objective_attack_by_turn_5":sum(x is not None and x<=5 for x in first),
+            "first_attack_turns":first,"first_german_capture_turns":captures,
+            "german_moves_by_turn":[sum(r["german_moves"][i] for r in rows) for i in range(7)],
+            "german_attacks_by_turn":[sum(r["german_attacks"][i] for r in rows) for i in range(7)],
+            "objective_attacks_by_turn":[sum(r["moscow_attacks"][i] for r in rows) for i in range(7)],
+            "native_rolls":sum(r["rolls"] for r in rows),
+            "local_ai_completed":sum(r["local_ai"]=="completed" for r in rows)}
+
+def strategy_comparison(args,evidence,base,recovery):
+    baseline=strategy_cohort(args,base,recovery,12,21,BASELINE_NATIVE_SHA,True)
+    candidate=strategy_cohort(args,base,recovery,TRIAL_FIRST,TRIAL_LAST,JAR_SHA,False)
+    result={"baseline":strategy_metrics(baseline),"candidate":strategy_metrics(candidate),
+            "trial_status":"complete_pending_review" if len(candidate)==10 else "incomplete",
+            "policy":"G2 supported objective tempo; Soviet policy unchanged",
+            "limits":"Independent native dice; small unpaired samples; descriptive comparison only. Not automatically promoted."}
+    evidence.say("STRATEGY TRIAL COMPARISON: "+json.dumps(result,separators=(",",":")))
+    return result
 
 def training_inspection(args,evidence,base,recovery):
     folder=training_dir(args.root)
@@ -1250,23 +1276,22 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
         status=execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof)
         if status==0:
             training_inspection(args,evidence,base,recovery)
-            strategy_baseline(args,evidence,base,recovery)
+            strategy_comparison(args,evidence,base,recovery)
         return status
-    require(False,"Read-only Night 2 audit release; no gameplay authorized until strategy test")
     require(args.approved_remote_resume,"Training requires explicit authorized resume")
     root=args.root;parent=root/"Campaigns"
     # Check the exact prior verification before writing reports or playing.
     verify_old_game(base,evidence.tests)
     (run,path,state),archives,fresh=select_run(base,parent,recovery)
+    limit=training_limit(run,fresh,archives)
+    if not fresh:require(state.get("native_controller_sha256")==JAR_SHA and state.get("controller_sha256")==base.digest(Path(__file__).resolve()),"Pending trial game uses different policy or driver")
+    strategy_cohort(args,base,recovery,12,21,BASELINE_NATIVE_SHA,True)
     folder=training_dir(root,True)
     availability=ollama_status()
     evidence.say("LOCAL OLLAMA STATUS: "+json.dumps(availability,sort_keys=True))
     # Preserve old single-campaign recovery semantics; never chain a fresh game
     # to a resumed/paused campaign in the same invocation.
-    limit=training_limit(run,fresh)
-    if limit==OVERNIGHT_GAMES:
-        require(len(archives)==OVERNIGHT_START-1,"Overnight batch requires all eleven verified archives")
-        require(availability["status"]=="available","Overnight batch requires available local evaluator")
+    require(availability["status"]=="available","G2 trial requires available local evaluator")
     batch=Path(tempfile.mkdtemp(prefix="batch-"+datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-",dir=folder))
     ledger=batch/"batch.json"
     batch_state={"schema":TRAINING_SCHEMA,"batch_id":batch.name,"created_utc":now(),"limit":limit,"status":"running","completed":[],"prior_verified":len(archives)}
@@ -1286,8 +1311,7 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
                 break
             (expected,_,_),previous,is_fresh=select_run(base,parent,recovery)
             if index>0:require(is_fresh,"Pending game found; no next training game")
-            if limit==OVERNIGHT_GAMES:
-                require(expected.name==campaign_name(OVERNIGHT_START+index),"Overnight campaign sequence changed")
+            require(expected.name==campaign_name(campaign_number(run.name)+index) and campaign_number(expected.name)<=TRIAL_LAST,"G2 campaign sequence changed")
             require(expected==run if index==0 else True,"Campaign selection changed")
             record(ledger,batch_state,current_campaign=expected.name)
             rc=execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof)
@@ -1309,6 +1333,7 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
         evidence.record(training_batch=batch.name,training_status=batch_state["status"],training_completed=batch_state["completed"])
         evidence.say("TRAINING BATCH RECEIPT: "+json.dumps(batch_state,sort_keys=True))
         evidence.say("TRAINING REPORT DIRECTORY: "+str(folder))
+        strategy_comparison(args,evidence,base,recovery)
         return 0
     except BaseException as exc:
         record(ledger,batch_state,status="stopped",error=type(exc).__name__)

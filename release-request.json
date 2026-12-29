@@ -1,10 +1,10 @@
 {
-  "release": "battle-for-moscow-integrated-reliability-024",
+  "release": "battle-for-moscow-local-selfplay-025",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "86913cba680500dc28ff396a55ee5f6982ff6abfd80fa1ddf75276896ec363dd",
-      "sha256": "acafd72d513841bdeba35a5efb0e3e89355d124a6fa1ba7870d0e041a8ec9ef6",
+      "before": "acafd72d513841bdeba35a5efb0e3e89355d124a6fa1ba7870d0e041a8ec9ef6",
+      "sha256": "da582c56135f581bcdb8a46e1cb645c7643e4ab4f39e4f3cede29da8aeec3259",
       "encoding": "raw"
     }
   ]

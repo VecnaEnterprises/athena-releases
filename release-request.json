@@ -1,11 +1,17 @@
 {
-  "release": "battle-for-moscow-night2-baseline-audit-027",
+  "release": "battle-for-moscow-german-tempo-trial-028",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "1e292abbac5c5663b24fe63074dbbaac3bafdbbebf2bcdd3a63eb811f4e00f24",
-      "sha256": "a0c37382bc2fe2c784b14a474cccddc94b1199fe738af680771fee86512e4435",
+      "before": "a0c37382bc2fe2c784b14a474cccddc94b1199fe738af680771fee86512e4435",
+      "sha256": "19563980f1d6f25a31264be3b2d8f6d0434e331e107a0fbfe705caf41a86ae98",
       "encoding": "raw"
+    },
+    {
+      "path": "Remote/AthenaNextTurn.jar",
+      "before": "17064149ab23d14022a0fc52ad6758e145bb68ede6d7510942122d697ba0b55a",
+      "sha256": "52bf9e9b6b562ec8925179586ed8c56c525a4e4193d868fcf8f4799997de5c8b",
+      "encoding": "base64"
     }
   ]
 }

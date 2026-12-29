@@ -1,10 +1,10 @@
 {
-  "release": "battle-for-moscow-overnight-training-026",
+  "release": "battle-for-moscow-night2-baseline-audit-027",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "da582c56135f581bcdb8a46e1cb645c7643e4ab4f39e4f3cede29da8aeec3259",
-      "sha256": "1e292abbac5c5663b24fe63074dbbaac3bafdbbebf2bcdd3a63eb811f4e00f24",
+      "before": "1e292abbac5c5663b24fe63074dbbaac3bafdbbebf2bcdd3a63eb811f4e00f24",
+      "sha256": "a0c37382bc2fe2c784b14a474cccddc94b1199fe738af680771fee86512e4435",
       "encoding": "raw"
     }
   ]

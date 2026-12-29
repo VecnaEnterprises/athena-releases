@@ -1,10 +1,10 @@
 {
-  "release": "battle-for-moscow-local-selfplay-025",
+  "release": "battle-for-moscow-overnight-training-026",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "acafd72d513841bdeba35a5efb0e3e89355d124a6fa1ba7870d0e041a8ec9ef6",
-      "sha256": "da582c56135f581bcdb8a46e1cb645c7643e4ab4f39e4f3cede29da8aeec3259",
+      "before": "da582c56135f581bcdb8a46e1cb645c7643e4ab4f39e4f3cede29da8aeec3259",
+      "sha256": "1e292abbac5c5663b24fe63074dbbaac3bafdbbebf2bcdd3a63eb811f4e00f24",
       "encoding": "raw"
     }
   ]

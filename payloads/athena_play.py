@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One-command offline campaign against the installed native VASSAL module."""
-import datetime, errno, hashlib, json, os, re, secrets, subprocess, tempfile, time, zipfile
+import datetime, errno, hashlib, json, os, re, secrets, subprocess, tempfile, time, zipfile, http.client
+from collections import Counter
 from pathlib import Path
 
 MODULE_SHA="8ed2e492953a836a7637aa6a0913fbdb664a2b664e11eb6f88228737da260e82"
@@ -876,7 +877,7 @@ def night4_pause(base,recovery,evidence,args,run,path,state,jar,parent,archives)
     evidence.say("BOUNDED TEST: paused safely at start of Turn 6; no full-campaign test.")
     return 0 if test_pass else 1
 
-def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
+def execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof):
     tests=evidence.tests
     old=verify_old_game(base,tests)
     module=args.root/"Modules/BattleForMoscowGDW-1.3.0.vmod"
@@ -1044,4 +1045,219 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     except BaseException as exc:
         record(path,state,status="stopped",error=str(exc) or type(exc).__name__)
         evidence.say("CAMPAIGN JOURNAL: "+str(path)+"; started="+str(state.get("apply_started_stage"))+" completed="+str(state.get("completed_stage")))
+        raise
+
+# Training wrapper: reuse the existing native engine and its exclusive locks.
+# The fixed remote invocation is limited to two campaigns. If a pending
+# campaign exists, the invocation may resume only that game, never start another.
+TRAINING_BATCH_GAMES = 2
+TRAINING_MODEL = "llama3.2:3b"
+TRAINING_SCHEMA = 1
+
+def training_dir(root, create=False):
+    folder=root
+    for part in ("Training","BattleForMoscow"):
+        folder=folder/part
+        require(not folder.is_symlink(),"Unsafe training directory")
+        if create:folder.mkdir(mode=0o700,exist_ok=True)
+        require(not folder.exists() or folder.is_dir(),"Invalid training directory")
+    return folder
+
+def local_ollama_json(method,path,payload=None,timeout=5):
+    # Direct loopback connection: no proxy, redirects, external endpoints,
+    # credentials, shell commands, or model downloads.
+    conn=http.client.HTTPConnection("127.0.0.1",11434,timeout=timeout)
+    try:
+        body=json.dumps(payload).encode("utf-8") if payload is not None else None
+        conn.request(method,path,body=body,headers={"Content-Type":"application/json"} if body else {})
+        response=conn.getresponse()
+        require(response.status==200,"Local Ollama HTTP "+str(response.status))
+        data=response.read(262145)
+        require(len(data)<=262144,"Local Ollama response exceeds limit")
+        value=json.loads(data)
+        require(isinstance(value,dict),"Invalid local Ollama response")
+        return value
+    finally:conn.close()
+
+def ollama_status():
+    try:
+        models=local_ollama_json("GET","/api/tags").get("models",[])
+        available=any(isinstance(x,dict) and x.get("name")==TRAINING_MODEL for x in models)
+        return {"model":TRAINING_MODEL,"status":"available" if available else "model_not_installed"}
+    except Exception as exc:
+        return {"model":TRAINING_MODEL,"status":"unavailable","reason":type(exc).__name__}
+
+def evaluate_with_ollama(facts,availability):
+    if availability["status"]!="available":return dict(availability)
+    task=("You are reviewing a completed historical tabletop strategy game, Battle for Moscow. "
+          "Use ONLY the supplied verified game statistics, not external rules or assumed unit positions. "
+          "In 100 words or fewer name one recorded success, one weakness, and one alternative strategy "
+          "to test. Explicitly mark hypotheses and don't infer luck or causation from raw dice alone. "
+          "Do not return commands, code, instructions to change files, or claim training has happened.")
+    try:
+        result=local_ollama_json("POST","/api/generate",{
+            "model":TRAINING_MODEL,"system":task,
+            "prompt":json.dumps(facts,sort_keys=True,separators=(",",":")),
+            "stream":False,"options":{"temperature":0.2,"num_predict":200,"num_ctx":4096},
+            "keep_alive":0},timeout=120)
+        response=result.get("response")
+        require(result.get("done") is True and isinstance(response,str) and response.strip(),
+                "Incomplete local AI evaluation")
+        return {"status":"completed","model":TRAINING_MODEL,"advisory":response.strip()[:2400],
+                "evaluation_tokens":result.get("eval_count")}
+    except Exception as exc:
+        return {"status":"failed","model":TRAINING_MODEL,"reason":type(exc).__name__}
+
+def training_facts(base,run,state):
+    # Read only verified native receipts. Never change the journal or saves.
+    sha=validate_archive(base,run,state)
+    rows=[]; totals=Counter(); outcomes=Counter(); dice=Counter(); selected=Counter(); odds=Counter()
+    for turn,j in enumerate(state["turns"],1):
+        dest=source_for(run,turn)
+        rp=dest.parent/"report.txt"
+        require(rp.is_file() and not rp.is_symlink() and rp.stat().st_size<=4*1024*1024,"Unsafe native report for evaluation")
+        text=rp.read_text(encoding="utf-8")
+        stats=receipt_line(text,marker(turn)+"; ",r"moves=\d+ reinforcements=\d+ combats=\d+ native rolls=\d+ loss actions=\d+ hex steps=\d+")
+        require(j["stats"]==stats,"Archived turn stats differ from native report")
+        vals={k.replace(" ","_"):int(v) for k,v in re.findall(r"(moves|reinforcements|combats|native rolls|loss actions|hex steps)=(\d+)",stats)}
+        totals.update(vals)
+        turn_outcomes=Counter();turn_dice=Counter();turn_attacks=Counter();turn_odds=Counter()
+        for line in text.splitlines():
+            m=re.fullmatch(r"NATIVE RESULT: (\w+) die=([1-6])",line)
+            if m:turn_outcomes[m[1]]+=1;turn_dice[m[2]]+=1
+            m=re.fullmatch(r"STRATEGY ATTACK: (German|Soviet) combat target=\d+ odds=(\d+) score=-?\d+ attackers=\d+",line)
+            if m:turn_attacks[m[1]]+=1;turn_odds[m[2]]+=1
+        outcomes.update(turn_outcomes);dice.update(turn_dice);selected.update(turn_attacks);odds.update(turn_odds)
+        owners=j.get("city_owners",{})
+        rows.append({"turn":turn,"moscow_owner":j["owner"],"counts":vals,"roll_outcomes":dict(sorted(turn_outcomes.items())),
+                     "observed_roll_receipts":sum(turn_dice.values()),"planned_attacks":dict(turn_attacks),
+                     "german_controlled_cities":sum(x=="German" for x in owners.values()) if owners else None,
+                     "soviet_controlled_cities":sum(x=="Soviet" for x in owners.values()) if owners else None,
+                     "native_reload_verified":True})
+    captures=[{"turn":x["turn"],"side":x["side"]} for x in state.get("captures",[])]
+    owner=state["owner"]
+    findings=["Final verified Moscow owner: "+owner+".",
+              ("German forces achieved the final Moscow objective." if owner=="German" else "German forces did not hold Moscow at the final checkpoint."),
+              "Native dice receipts are observed outcomes, not a luck-versus-strategy causal analysis."]
+    hypotheses=(["Test whether earlier supported advances and concentrating on the Moscow objective improve German results.",
+                 "Compare defensive ring and garrison retention against a baseline using repeated games."]
+                if owner=="Soviet" else ["Test whether a stronger Soviet defensive ring or earlier concentration near Moscow improves results."])
+    return {"campaign":run.name,"game":"Battle for Moscow","winner":owner,"verified_turns":7,
+            "final_sha256":sha,"turns":rows,"totals":dict(totals),"native_result_histogram":dict(sorted(outcomes.items())),
+            "observed_die_histogram":dict(sorted(dice.items())),"observed_roll_receipts":sum(dice.values()),
+            "planned_attack_counts":dict(selected),"planned_attack_odds_histogram":dict(odds),
+            "moscow_control_events":captures,"final_city_owners":state.get("city_owners",{}),
+            "attempt_count":state.get("attempt_count"),"elapsed_seconds":state.get("elapsed_seconds"),
+            "recovery_events":len(state.get("recovery_events",[])),
+            "controller_sha256":state.get("controller_sha256"),"native_controller_sha256":state.get("native_controller_sha256"),
+            "findings":findings,"hypotheses_to_test":hypotheses,
+            "limits":"Planned-attack receipts are not necessarily executed attacks. No counterfactual or luck-adjusted strength estimate."}
+
+def training_report(base,recovery,evidence,folder,run,availability):
+    path,state=journal_for(run,recovery)
+    facts=training_facts(base,run,state)
+    journal_hash=base.digest(path)
+    target=folder/(run.name+".json")
+    require(not target.is_symlink(),"Unsafe training report path")
+    if target.exists():
+        old=recovery.read_json(target)
+        require(old.get("schema")==TRAINING_SCHEMA and old.get("journal_sha256")==journal_hash and
+                old.get("facts")==facts,"Existing after-action report conflicts with verified archive")
+        report=old
+    else:
+        # Only summarize bounded verified facts; the advisory has no authority
+        # to execute actions, select rules, or change strategies/controller code.
+        compact={k:v for k,v in facts.items() if k not in ("final_sha256","controller_sha256","native_controller_sha256")}
+        model=evaluate_with_ollama(compact,availability)
+        require(base.digest(path)==journal_hash and validate_archive(base,run,state)==facts["final_sha256"],
+                "Archive changed during evaluation")
+        report={"schema":TRAINING_SCHEMA,"created_utc":now(),"journal_sha256":journal_hash,"facts":facts,"local_ai":model}
+        record(target,report)
+    evidence.say("AFTER-ACTION VERIFIED: "+run.name+"; winner="+facts["winner"]+"; turns=7; native rolls="+
+                 str(facts["totals"]["native_rolls"])+"; observed dice receipts="+str(facts["observed_roll_receipts"])+
+                 "; Ollama="+report["local_ai"]["status"]+"; report SHA-256="+base.digest(target))
+    return {"campaign":run.name,"winner":facts["winner"],"verified_turns":7,"final_sha256":facts["final_sha256"],
+            "report_sha256":base.digest(target),"local_ai":report["local_ai"]["status"],
+            "native_rolls":facts["totals"]["native_rolls"],"elapsed_seconds":facts["elapsed_seconds"]}
+
+def training_inspection(args,evidence,base,recovery):
+    folder=training_dir(args.root)
+    if not folder.exists():
+        evidence.say("TRAINING STATUS: no reports yet")
+    else:
+        reports=[];batches=[]
+        for p in sorted(folder.iterdir()):
+            require(not p.is_symlink(),"Unsafe training artifact")
+            if p.suffix==".json" and campaign_number(p.stem) is not None:
+                report=recovery.read_json(p);f=report["facts"]
+                require(f["campaign"]==p.stem and report["schema"]==TRAINING_SCHEMA,"Invalid training report")
+                reports.append({"campaign":p.stem,"winner":f["winner"],"turns":f["verified_turns"],"native_rolls":f["totals"]["native_rolls"],"local_ai":report["local_ai"]["status"],"sha256":base.digest(p)})
+            if p.is_dir() and p.name.startswith("batch-"):
+                j=p/"batch.json"
+                if j.is_file() and not j.is_symlink():batches.append(recovery.read_json(j))
+        evidence.say("TRAINING STATUS: "+json.dumps({"reports":len(reports),"wins":dict(Counter(r["winner"] for r in reports)),
+                     "local_ai_completed":sum(r["local_ai"]=="completed" for r in reports),"recent_reports":reports[-2:],
+                     "last_batch":batches[-1] if batches else None},sort_keys=True))
+    evidence.say("LOCAL OLLAMA STATUS: "+json.dumps(ollama_status(),sort_keys=True))
+
+def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
+    if args.inspect_only:
+        status=execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof)
+        if status==0:training_inspection(args,evidence,base,recovery)
+        return status
+    require(args.approved_remote_resume,"Training requires explicit authorized resume")
+    root=args.root;parent=root/"Campaigns"
+    # Check the exact prior verification before writing reports or playing.
+    verify_old_game(base,evidence.tests)
+    (run,path,state),archives,fresh=select_run(base,parent,recovery)
+    folder=training_dir(root,True)
+    availability=ollama_status()
+    evidence.say("LOCAL OLLAMA STATUS: "+json.dumps(availability,sort_keys=True))
+    # Preserve old single-campaign recovery semantics; never chain a fresh game
+    # to a resumed/paused campaign in the same invocation.
+    limit=TRAINING_BATCH_GAMES if fresh else 1
+    batch=Path(tempfile.mkdtemp(prefix="batch-"+datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-",dir=folder))
+    ledger=batch/"batch.json"
+    batch_state={"schema":TRAINING_SCHEMA,"batch_id":batch.name,"created_utc":now(),"limit":limit,"status":"running","completed":[],"prior_verified":len(archives)}
+    record(ledger,batch_state)
+    evidence.say("TRAINING BATCH START: "+batch.name+"; max games="+str(limit))
+    try:
+        # Backfill prior verified campaigns with missing reports, but do not
+        # spend local model time on old campaigns on the first live batch.
+        for name in archives:
+            training_report(base,recovery,evidence,folder,parent/name,{"status":"historical_facts_only","model":TRAINING_MODEL})
+        for index in range(limit):
+            stop=folder/"STOP_AFTER_GAME"
+            require(not stop.is_symlink(),"Unsafe training stop marker")
+            if stop.exists():
+                record(ledger,batch_state,status="stopped_at_boundary")
+                evidence.say("TRAINING STOPPED: requested at safe campaign boundary")
+                break
+            (expected,_,_),previous,is_fresh=select_run(base,parent,recovery)
+            if index>0:require(is_fresh,"Pending game found; no next training game")
+            require(expected==run if index==0 else True,"Campaign selection changed")
+            record(ledger,batch_state,current_campaign=expected.name)
+            rc=execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof)
+            if rc!=0:
+                record(ledger,batch_state,status="stopped",return_code=rc)
+                return rc
+            jp,finished=journal_for(expected,recovery)
+            if finished.get("status")!="passed":
+                record(ledger,batch_state,status="paused")
+                evidence.say("TRAINING PAUSED: existing incomplete campaign; no additional game")
+                return 0
+            verify_archives(base,parent,recovery,previous)
+            receipt=training_report(base,recovery,evidence,folder,expected,availability)
+            require(receipt["campaign"] not in {r["campaign"] for r in batch_state["completed"]},"Duplicate training result")
+            batch_state["completed"].append(receipt)
+            record(ledger,batch_state,current_campaign=None)
+            evidence.say("TRAINING PROGRESS: "+str(index+1)+"/"+str(limit)+"; "+expected.name+"; winner="+receipt["winner"])
+        if batch_state["status"]=="running":record(ledger,batch_state,status="completed",completed_utc=now())
+        evidence.record(training_batch=batch.name,training_status=batch_state["status"],training_completed=batch_state["completed"])
+        evidence.say("TRAINING BATCH RECEIPT: "+json.dumps(batch_state,sort_keys=True))
+        evidence.say("TRAINING REPORT DIRECTORY: "+str(folder))
+        return 0
+    except BaseException as exc:
+        record(ledger,batch_state,status="stopped",error=type(exc).__name__)
+        evidence.say("TRAINING BATCH STOPPED: "+batch.name+"; completed="+str(len(batch_state["completed"])))
         raise

@@ -1,10 +1,16 @@
 {
-  "release": "battle-for-moscow-nine-hour-compare-030",
+  "release": "battle-for-moscow-reusable-training-031",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "a574fd6bf532afafdb0c6efa3a377a98abc66ee1245039e52becf0f39a845767",
-      "sha256": "173345bb24fba6425d3e79d73dd2ee2af8c56c31f22cca70e0cb2feef2bda7ba",
+      "before": "173345bb24fba6425d3e79d73dd2ee2af8c56c31f22cca70e0cb2feef2bda7ba",
+      "sha256": "dfd01b3a46fd00ac70ffd412c3dff9de7e24d32871f3d838e46c2f1eafd72047",
+      "encoding": "raw"
+    },
+    {
+      "path": "Remote/athena_recovery.py",
+      "before": "311eef38c53e15211fa644f487282a208ab47125837d96e8d0d6f7386adf484c",
+      "sha256": "be5e09ded18928363e38a8a261d20f831c1976db1cbed34e282957f94ace2aad",
       "encoding": "raw"
     }
   ]

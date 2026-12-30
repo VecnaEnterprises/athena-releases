@@ -1,17 +1,11 @@
 {
-  "release": "battle-for-moscow-german-tempo-trial-028",
+  "release": "battle-for-moscow-isolated-simulation-029",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "a0c37382bc2fe2c784b14a474cccddc94b1199fe738af680771fee86512e4435",
-      "sha256": "19563980f1d6f25a31264be3b2d8f6d0434e331e107a0fbfe705caf41a86ae98",
+      "before": "19563980f1d6f25a31264be3b2d8f6d0434e331e107a0fbfe705caf41a86ae98",
+      "sha256": "a574fd6bf532afafdb0c6efa3a377a98abc66ee1245039e52becf0f39a845767",
       "encoding": "raw"
-    },
-    {
-      "path": "Remote/AthenaNextTurn.jar",
-      "before": "17064149ab23d14022a0fc52ad6758e145bb68ede6d7510942122d697ba0b55a",
-      "sha256": "52bf9e9b6b562ec8925179586ed8c56c525a4e4193d868fcf8f4799997de5c8b",
-      "encoding": "base64"
     }
   ]
 }

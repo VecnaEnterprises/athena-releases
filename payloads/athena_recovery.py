@@ -429,6 +429,8 @@ def execute(args,evidence,base,program):
     action,source,h,proof=select_action(evidence.tests,base,args.reload_final)
     evidence.record(status="selected",action=action,checkpoint=str(source) if source else None,checkpoint_sha256=h,proof=proof,policy=args.policy)
     evidence.say("RECOVERY DECISION: "+action)
+    if getattr(args,"training_action",None)=="start" and action!="already_verified":
+        raise Halt("Training requires the original verified recovery anchor; no recovery or game launched.")
     if action=="already_verified":
         if args.approved_remote_resume or args.inspect_only:
             # Fixed, signed single-turn continuation; no arbitrary command arguments.
@@ -473,17 +475,68 @@ def execute(args,evidence,base,program):
     evidence.say("MILESTONE VERIFIED: native Turn 3 checkpoint reloaded. This is not a complete game.")
     return 0
 
-def main():
+def parse_request(argv=None):
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root",type=Path,default=DEFAULT_ROOT)
     ap.add_argument("--policy",choices=("ollama","deterministic"),default="ollama")
     ap.add_argument("--inspect-only",action="store_true",help="Inspect existing Player without game actions.")
     ap.add_argument("--reload-final",action="store_true")
     ap.add_argument("--approved-remote-resume",action="store_true",help="Explicit authorization for the fixed remote resume command; board must be untouched.")
-    args=ap.parse_args();args.root=args.root.expanduser().resolve()
+    ap.add_argument("--training-action",choices=("start","status","stop"),
+                    help="Dedicated local training operation; never a generic command.")
+    ap.add_argument("--approved-training",action="store_true",
+                    help="Explicit authorization for a fixed local training start/stop command.")
+    window=ap.add_mutually_exclusive_group()
+    window.add_argument("--training-minutes",type=int)
+    window.add_argument("--training-until",help="ISO 8601 deadline with explicit UTC offset.")
+    args=ap.parse_args(argv);args.root=args.root.expanduser().resolve()
+    if args.training_action is None:
+        if args.approved_training or args.training_minutes is not None or args.training_until is not None:
+            ap.error("Training authorization and window require an explicit training action.")
+        return args
+    if args.root!=DEFAULT_ROOT.resolve() or args.reload_final or args.approved_remote_resume or args.policy!="ollama":
+        ap.error("Training uses only the fixed Athena root and local model; legacy recovery options cannot be combined.")
+    if args.training_action=="start":
+        if not args.approved_training or args.inspect_only:
+            ap.error("Training start requires explicit local authorization and cannot be read-only.")
+        if (args.training_minutes is None)==(args.training_until is None):
+            ap.error("Specify exactly one training window.")
+        import athena_play
+        try:athena_play.training_window(args)
+        except (RuntimeError,ValueError,OverflowError) as exc:ap.error(str(exc))
+        # Native game authorization is set internally only after the separate,
+        # dedicated training action has passed its own checks.
+        args.approved_remote_resume=True
+    elif args.training_minutes is not None or args.training_until is not None:
+        ap.error("Only start accepts a time window.")
+    elif args.training_action=="status":
+        if args.approved_training:
+            ap.error("Status is read-only and does not use start/stop authorization.")
+        args.inspect_only=True
+    elif not args.approved_training or args.inspect_only:
+        ap.error("Training stop requires explicit local authorization.")
+    return args
+
+def main():
+    args=parse_request()
     tests=args.root/"Tests"
     if not tests.is_dir():
         print("STOP: Tests directory not found:",tests,file=sys.stderr);return 1
+    # Status and stop only access the reusable training ledger or a single
+    # batch-scoped marker. They must not wait on the long-running game locks,
+    # load the native engine, touch saved games, or run a recovery action.
+    if args.training_action in ("status","stop"):
+        try:
+            import athena_play
+            if args.training_action=="status":
+                result=athena_play.reusable_training_status(args.root,sys.modules[__name__])
+            else:
+                result=athena_play.reusable_training_stop(args.root,sys.modules[__name__])
+            print(json.dumps(result,separators=(",",":")))
+            return 0
+        except Exception as exc:
+            print("STOP: "+str(exc),file=sys.stderr)
+            return 1
     evidence=Evidence(tests);rc=1
     try:
         # Lock both prior entrypoints to prevent overlap with the existing workflow.

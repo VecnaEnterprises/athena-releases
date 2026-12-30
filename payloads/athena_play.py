@@ -1099,14 +1099,15 @@ def evaluate_with_ollama(facts,availability):
     if availability["status"]!="available":return dict(availability)
     task=("You are reviewing a completed historical tabletop strategy game, Battle for Moscow. "
           "Use ONLY the supplied verified game statistics, not external rules or assumed unit positions. "
-          "In 100 words or fewer name one recorded success, one weakness, and one alternative strategy "
-          "to test. Explicitly mark hypotheses and don't infer luck or causation from raw dice alone. "
+          "Review both German and Soviet sides separately. For EACH side, in no more than 70 words, "
+          "name one supported success, one supported weakness, and one alternative strategy to test. "
+          "If evidence is insufficient, say so. Mark alternatives as hypotheses and don't infer luck or causation from raw dice alone. "
           "Do not return commands, code, instructions to change files, or claim training has happened.")
     try:
         result=local_ollama_json("POST","/api/generate",{
             "model":TRAINING_MODEL,"system":task,
             "prompt":json.dumps(facts,sort_keys=True,separators=(",",":")),
-            "stream":False,"options":{"temperature":0.2,"num_predict":200,"num_ctx":4096},
+            "stream":False,"options":{"temperature":0.2,"num_predict":320,"num_ctx":4096},
             "keep_alive":0},timeout=120)
         response=result.get("response")
         require(result.get("done") is True and isinstance(response,str) and response.strip(),
@@ -1418,7 +1419,7 @@ def night030_can_start(elapsed,durations):
     # is allowed to finish safely rather than interrupted at the deadline.
     reserve=max(480, (max(durations[-6:])*1.20+30) if durations else 480)
     return elapsed+reserve<=NIGHT030_SECONDS
-def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
+def execute_night030(args,evidence,base,recovery,anchor,anchor_sha,proof):
     if args.inspect_only:
         return night030_inspect(args,evidence,base,recovery,anchor,anchor_sha,proof)
     global JAR_SHA
@@ -1499,3 +1500,278 @@ def execute(args,evidence,base,recovery,anchor,anchor_sha,proof):
     finally:
         JAR_SHA=CANDIDATE_NATIVE_SHA
         if awake is not None and awake.poll() is None:awake.terminate();awake.wait(timeout=5)
+
+# Reusable training controller. This is a separate, explicitly authorized
+# operation; the legacy one-shot trigger is never silently repurposed.
+TRAIN_MIN_SECONDS = 10 * 60
+TRAIN_MAX_SECONDS = 24 * 3600
+TRAIN_MAX_GAMES = 400
+TRAIN_BATCH_RE = re.compile(r"batch-reusable-\d{8}T\d{6}Z-[0-9a-f]{12}")
+
+def training_window(args, current=None):
+    """Resolve exactly one bounded duration or timezone-aware deadline."""
+    current = current or datetime.datetime.now(datetime.timezone.utc)
+    minutes = getattr(args, "training_minutes", None)
+    until = getattr(args, "training_until", None)
+    require((minutes is None) != (until is None), "Specify exactly one training duration or deadline")
+    if minutes is not None:
+        require(type(minutes) is int, "Training minutes must be a whole number")
+        seconds = minutes * 60
+        require(TRAIN_MIN_SECONDS <= seconds <= TRAIN_MAX_SECONDS,
+                "Training window must be between 10 minutes and 24 hours")
+        deadline = current + datetime.timedelta(seconds=seconds)
+    else:
+        require(isinstance(until, str) and len(until) <= 40, "Invalid training deadline")
+        try:
+            deadline = datetime.datetime.fromisoformat(until)
+            require(deadline.tzinfo is not None and deadline.utcoffset() is not None,
+                    "Deadline must contain an explicit UTC offset")
+            deadline = deadline.astimezone(datetime.timezone.utc)
+        except (ValueError, OverflowError) as exc:
+            raise RuntimeError("Invalid training deadline") from exc
+        seconds = (deadline-current).total_seconds()
+    require(TRAIN_MIN_SECONDS <= seconds <= TRAIN_MAX_SECONDS,
+            "Training window must be between 10 minutes and 24 hours")
+    return seconds, deadline.isoformat()
+
+def training_batch_states(folder, recovery):
+    if not folder.exists():
+        return []
+    batches = []
+    for p in sorted(folder.iterdir()):
+        if not TRAIN_BATCH_RE.fullmatch(p.name):
+            continue
+        require(p.is_dir() and not p.is_symlink(), "Unsafe reusable batch directory")
+        ledger = p / "batch.json"
+        require(ledger.is_file() and not ledger.is_symlink(), "Incomplete batch ledger; review required")
+        state = recovery.read_json(ledger)
+        require(state.get("batch_id") == p.name and state.get("schema") == TRAINING_SCHEMA,
+                "Training batch identity mismatch")
+        require(state.get("status") in ("running", "completed", "stopped", "stopped_at_boundary"),
+                "Unknown training batch status")
+        batches.append((p, state))
+    return sorted(batches, key=lambda pair: (pair[1].get("created_utc", ""), pair[0].name))
+
+def reusable_training_status(root, recovery):
+    batches = training_batch_states(training_dir(root), recovery)
+    active = [(p, s) for p, s in batches if s["status"] == "running"]
+    require(len(active) <= 1, "Multiple running batch ledgers; review required")
+    if not batches:
+        return {"status": "not_started"}
+    p, state = active[0] if active else batches[-1]
+    receipt = night030_compact(state)
+    receipt["deadline_utc"] = state["deadline_utc"]
+    marker = p / "STOP_AFTER_GAME"
+    require(not marker.is_symlink() and (not marker.exists() or marker.is_file()), "Unsafe stop marker")
+    receipt["stop_requested"] = marker.is_file()
+    receipt["wins"] = dict(Counter(r["winner"] for r in state["completed"]))
+    receipt["comparison"] = state.get("comparison", {})
+    return receipt
+
+def reusable_training_stop(root, recovery):
+    """Request safe stop of active reusable batch, never a global or stale stop."""
+    batches = training_batch_states(training_dir(root), recovery)
+    active = [(p, s) for p, s in batches if s["status"] == "running"]
+    require(len(active) <= 1, "Multiple running batch ledgers; review required")
+    if not active:
+        return {"status": "not_running"}
+    p, state = active[0]
+    marker = p / "STOP_AFTER_GAME"
+    require(not marker.is_symlink() and (not marker.exists() or marker.is_file()), "Unsafe stop marker")
+    if not marker.exists():
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            require(marker.is_file() and not marker.is_symlink(), "Unsafe stop marker")
+    return {"status": "stop_requested", "batch_id": p.name,
+            "current_campaign": state.get("current_campaign")}
+
+def reusable_can_start(elapsed, duration, durations):
+    reserve = max(480, max(durations[-6:], default=0)*1.20+30)
+    return elapsed + reserve <= duration
+
+def training_progress(prior, rows):
+    result = night030_comparison(prior, rows)
+    result["session"] = result.pop("overnight")
+    return result
+
+def reusable_prior_rows(args, base, recovery, folder, legacy, histories):
+    # Include all compatible receipts from previous batches, without changing
+    # their reports or comparing duplicate game IDs.
+    prior = {"baseline": strategy_cohort(args, base, recovery, 12, 21, BASELINE_NATIVE_SHA, True),
+             "candidate": strategy_cohort(args, base, recovery, 22, 31, CANDIDATE_NATIVE_SHA, True)}
+    seen = {r["n"] for items in prior.values() for r in items}
+    states = ([recovery.read_json(legacy)] if legacy.exists() else []) + [s for _,s in histories]
+    hashes = {"baseline": BASELINE_NATIVE_SHA, "candidate": CANDIDATE_NATIVE_SHA}
+    for state in states:
+        for receipt in state.get("completed", []):
+            policy = receipt.get("policy")
+            require(policy in hashes and receipt.get("native_controller_sha256") == hashes[policy],
+                    "Earlier receipt policy does not match pinned native controller")
+            row = night030_row(args, base, recovery, folder, receipt, hashes[policy])
+            require(row["n"] >= NIGHT030_FIRST and row["n"] not in seen,
+                    "Duplicate or invalid earlier training receipt")
+            seen.add(row["n"])
+            prior[policy].append(row)
+    return prior
+
+def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
+    import fcntl, shutil, stat
+    global JAR_SHA
+    require(getattr(args, "approved_training", False) is True and args.approved_remote_resume is True,
+            "Training requires a separately authorized local training command")
+    require(not args.inspect_only, "Read-only command cannot start training")
+    duration, deadline = training_window(args)
+    root = args.root
+    parent = root / "Campaigns"
+    verify_old_game(base, evidence.tests)
+    folder = training_dir(root, True)
+    fd = os.open(folder / ".reusable-training.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    awake = None
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "Unsafe training lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Training is already running") from exc
+        histories = training_batch_states(folder, recovery)
+        require(not any(s["status"] == "running" for _, s in histories),
+                "An earlier batch is still marked running; inspect/recover before another run")
+        # Keep old runs and the original one-shot ledger immutable.
+        legacy = folder / NIGHT030_BATCH / "batch.json"
+        if legacy.exists():
+            require(legacy.is_file() and not legacy.is_symlink() and not legacy.parent.is_symlink(),
+                    "Unsafe legacy ledger")
+            require(recovery.read_json(legacy).get("status") != "running", "Legacy batch is still running")
+        (run, _, pending), archives, fresh = select_run(base, parent, recovery)
+        first = campaign_number(run.name)
+        require(fresh and pending is None and first >= NIGHT030_FIRST and
+                set(archives) == {campaign_name(i) for i in range(1, first)},
+                "Expected contiguous verified archives and no unresolved campaign")
+        verify_archives(base, parent, recovery, archives)
+        paths, hashes = night030_inputs(root, base)
+        prior = reusable_prior_rows(args, base, recovery, folder, legacy, histories)
+        availability = ollama_status()
+        require(availability["status"] == "available", "Local Ollama reviewer unavailable; no game launched")
+        require(shutil.disk_usage(root).free >= 5*1024**3, "Less than 5 GiB free; no game launched")
+        # Preflight time counts against the requested deadline.
+        duration = (datetime.datetime.fromisoformat(deadline) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        require(duration >= 480, "Not enough time remains to begin a new game")
+        limit = min(TRAIN_MAX_GAMES, 1000000 - first)
+        batch_id = "batch-reusable-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(6)
+        batch = folder / batch_id
+        batch.mkdir(mode=0o700)
+        ledger = batch / "batch.json"
+        rows = {"baseline": [], "candidate": []}
+        durations = []
+        start = time.monotonic()
+        state = {"schema": TRAINING_SCHEMA, "batch_id": batch_id, "created_utc": now(),
+                 "deadline_utc": deadline, "duration_seconds": duration, "limit": limit,
+                 "status": "running", "prior_verified": len(archives), "completed": [],
+                 "current_campaign": None, "current_policy": None, "strategy_hashes": hashes,
+                 "comparison": training_progress(prior, rows)}
+        record(ledger, state)
+        def finish(status, reason):
+            record(ledger, state, status=status, stop_reason=reason, completed_utc=now(),
+                   elapsed_seconds=round(time.monotonic()-start,1),
+                   comparison=training_progress(prior, rows))
+            evidence.say("REUSABLE TRAINING RECEIPT: " + json.dumps(night030_compact(state), separators=(",", ":")))
+        try:
+            evidence.say("REUSABLE TRAINING START: " + batch_id + "; deadline=" + deadline)
+            awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-s", "-w", str(os.getpid())],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.15)
+            require(awake.poll() is None, "Could not keep Mac awake for training")
+            for i in range(limit):
+                elapsed = time.monotonic()-start
+                if not reusable_can_start(elapsed, duration, durations):
+                    finish("completed", "deadline reserve; no new game started")
+                    return 0
+                stop = batch / "STOP_AFTER_GAME"
+                global_stop = folder / "STOP_AFTER_GAME"
+                require(not stop.is_symlink() and not global_stop.is_symlink(), "Unsafe stop marker")
+                if stop.exists() or global_stop.exists():
+                    finish("stopped_at_boundary", "stop requested")
+                    return 0
+                if shutil.disk_usage(root).free < 5*1024**3:
+                    finish("stopped_at_boundary", "free-space reserve")
+                    return 0
+                require(awake.poll() is None, "Sleep assertion ended")
+                n = first+i
+                policy = "baseline" if n % 2 == 0 else "candidate"
+                (expected, _, pending), previous, is_fresh = select_run(base, parent, recovery)
+                require(is_fresh and pending is None and expected.name == campaign_name(n) and
+                        set(previous) == {campaign_name(j) for j in range(1,n)},
+                        "Unexpected unresolved or missing campaign; no replay")
+                verify_archives(base, parent, recovery, archives)
+                paths, hashes = night030_inputs(root, base)
+                require(ollama_status()["status"] == "available", "Local Ollama reviewer unavailable")
+                # Recheck both time and stop after the potentially expensive archive validation.
+                if stop.exists() or global_stop.exists():
+                    finish("stopped_at_boundary", "stop requested during preflight")
+                    return 0
+                if not reusable_can_start(time.monotonic()-start, duration, durations):
+                    finish("completed", "deadline reserve after preflight")
+                    return 0
+                record(ledger, state, current_campaign=expected.name, current_policy=policy)
+                t = time.monotonic()
+                JAR_SHA = hashes[policy]
+                try:
+                    rc = execute_one(args, evidence, base, recovery, anchor, anchor_sha, proof, jar_override=paths[policy])
+                finally:
+                    JAR_SHA = CANDIDATE_NATIVE_SHA
+                if rc != 0:
+                    finish("stopped", "native campaign returned " + str(rc))
+                    return rc
+                _, finished = journal_for(expected, recovery)
+                require(finished.get("status") == "passed" and
+                        finished.get("native_controller_sha256") == hashes[policy],
+                        "Campaign not verified under selected strategy")
+                verify_archives(base, parent, recovery, previous)
+                receipt = training_report(base, recovery, evidence, folder, expected, availability)
+                row = night030_row(args, base, recovery, folder, receipt, hashes[policy])
+                require(row["n"] == n and receipt["local_ai"] == row["local_ai"], "Batch report identity mismatch")
+                receipt.update(policy=policy, native_controller_sha256=hashes[policy])
+                state["completed"].append(receipt)
+                rows[policy].append(row)
+                durations.append(time.monotonic()-t)
+                record(ledger, state, current_campaign=None, current_policy=None,
+                       elapsed_seconds=round(time.monotonic()-start,1),
+                       comparison=training_progress(prior,rows))
+                evidence.say("REUSABLE TRAINING PROGRESS: " + str(len(state["completed"])) + " verified; winner=" + receipt["winner"])
+                if receipt["local_ai"] != "completed":
+                    finish("stopped_at_boundary", "local evaluation incomplete")
+                    return 0
+            finish("completed", "safety game-count cap")
+            return 0
+        except BaseException as exc:
+            finish("stopped", type(exc).__name__ + ": " + str(exc)[:200])
+            raise
+        finally:
+            JAR_SHA = CANDIDATE_NATIVE_SHA
+            if awake is not None and awake.poll() is None:
+                awake.terminate()
+                try:
+                    awake.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    awake.kill()
+                    awake.wait(timeout=5)
+    finally:
+        os.close(fd)
+
+def execute(args, evidence, base, recovery, anchor, anchor_sha, proof):
+    action = getattr(args, "training_action", None)
+    if action == "start":
+        return execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof)
+    if action == "status":
+        require(args.inspect_only, "Training status must use read-only command")
+        evidence.say("REUSABLE TRAINING STATUS: " + json.dumps(reusable_training_status(args.root,recovery), separators=(",",":")))
+        return 0
+    if action == "stop":
+        require(getattr(args, "approved_training", False) is True and not args.inspect_only,
+                "Stopping training requires an explicitly authorized local stop command")
+        evidence.say("REUSABLE TRAINING STOP: " + json.dumps(reusable_training_stop(args.root,recovery), separators=(",",":")))
+        return 0
+    require(action is None, "Unknown training command")
+    return execute_night030(args, evidence, base, recovery, anchor, anchor_sha, proof)

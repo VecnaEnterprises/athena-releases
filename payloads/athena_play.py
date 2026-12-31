@@ -1095,27 +1095,76 @@ def ollama_status():
     except Exception as exc:
         return {"model":TRAINING_MODEL,"status":"unavailable","reason":type(exc).__name__}
 
+ATHENA_IDENTITY = (
+    "You are Athena, named for the Greek goddess of wisdom and strategic warfare. "
+    "You are the user's local AI reviewer for historical tabletop wargame simulations, "
+    "starting with Battle for Moscow and eventually Campaign for North Africa. "
+    "Your purpose is to learn from verified simulated games, compare strategies for both sides "
+    "fairly, propose testable hypotheses, and report mistakes honestly. "
+    "Respect game rules and fog of war. Never invent events, rules, units or results. "
+    "Your advice has no authority to execute actions, change files or policies, or promote strategies. "
+    "Never claim that model weights or a strategy have improved without measured evidence."
+)
+def bilateral_advisory(response):
+    try:
+        value=json.loads(response)
+        require(isinstance(value,dict),"Advisory must be an object")
+        clean={}
+        for side in ("German","Soviet"):
+            item=value.get(side)
+            require(isinstance(item,dict),"Missing side")
+            clean[side]={}
+            for field in ("success","weakness","hypothesis"):
+                v=item.get(field)
+                require(isinstance(v,str) and 0<len(v.strip())<=800,"Missing or oversized advisory")
+                clean[side][field]=v.strip()
+        return clean
+    except (ValueError,RuntimeError,TypeError):
+        return None
+
 def evaluate_with_ollama(facts,availability):
     if availability["status"]!="available":return dict(availability)
-    task=("You are reviewing a completed historical tabletop strategy game, Battle for Moscow. "
-          "Use ONLY the supplied verified game statistics, not external rules or assumed unit positions. "
-          "Review both German and Soviet sides separately. For EACH side, in no more than 70 words, "
-          "name one supported success, one supported weakness, and one alternative strategy to test. "
-          "If evidence is insufficient, say so. Mark alternatives as hypotheses and don't infer luck or causation from raw dice alone. "
-          "Do not return commands, code, instructions to change files, or claim training has happened.")
+    task=(ATHENA_IDENTITY+" Use ONLY the supplied verified game statistics, not external rules "
+          "or assumed unit positions. Review both German and Soviet sides separately. "
+          "Return a JSON object with keys German and Soviet. Each contains success, weakness, "
+          "and hypothesis, each a short evidence-grounded sentence. If evidence is insufficient, "
+          "say so. Alternatives are hypotheses only; do not infer luck or causation from dice alone. "
+          "Do not return code or commands.")
     try:
         result=local_ollama_json("POST","/api/generate",{
             "model":TRAINING_MODEL,"system":task,
             "prompt":json.dumps(facts,sort_keys=True,separators=(",",":")),
-            "stream":False,"options":{"temperature":0.2,"num_predict":320,"num_ctx":4096},
+            "stream":False,"options":{"temperature":0.2,"num_predict":400,"num_ctx":4096},
             "keep_alive":0},timeout=120)
         response=result.get("response")
         require(result.get("done") is True and isinstance(response,str) and response.strip(),
                 "Incomplete local AI evaluation")
-        return {"status":"completed","model":TRAINING_MODEL,"advisory":response.strip()[:2400],
+        sides=bilateral_advisory(response)
+        return {"status":"completed","model":TRAINING_MODEL,"identity":"Athena",
+                "advisory":response.strip()[:2400],"bilateral":sides,
+                "analysis_format":"structured" if sides else "raw_unverified_format",
                 "evaluation_tokens":result.get("eval_count")}
     except Exception as exc:
-        return {"status":"failed","model":TRAINING_MODEL,"reason":type(exc).__name__}
+        return {"status":"failed","model":TRAINING_MODEL,"identity":"Athena","reason":type(exc).__name__}
+
+def bilateral_evidence(run, facts):
+    # Keep the historical facts schema exactly unchanged; add side-specific
+    # evidence only to new reports. Count observed log entries, not imagined moves.
+    result={side:{"moves_by_turn":[],"planned_attacks_by_turn":[],"objective_attacks_by_turn":[],
+                  "controlled_cities_by_turn":[],"winner":facts["winner"]==side}
+            for side in ("German","Soviet")}
+    for turn,row in enumerate(facts["turns"],1):
+        path=source_for(run,turn).parent/"report.txt"
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size<=4*1024*1024,
+                "Unsafe bilateral native report")
+        lines=path.read_text(encoding="utf-8").splitlines()
+        for side,record in result.items():
+            record["moves_by_turn"].append(sum(line.startswith("STRATEGY MOVE: "+side+" ") for line in lines))
+            attacks=[m for line in lines if (m:=re.fullmatch(r"STRATEGY ATTACK: "+side+r" combat target=(\d+) odds=(\d+) score=-?\d+ attackers=\d+",line))]
+            record["planned_attacks_by_turn"].append(len(attacks))
+            record["objective_attacks_by_turn"].append(sum(m[1]=="1103" for m in attacks))
+            record["controlled_cities_by_turn"].append(row[side.lower()+"_controlled_cities"])
+    return result
 
 def training_facts(base,run,state):
     # Read only verified native receipts. Never change the journal or saves.
@@ -1177,10 +1226,13 @@ def training_report(base,recovery,evidence,folder,run,availability):
         # Only summarize bounded verified facts; the advisory has no authority
         # to execute actions, select rules, or change strategies/controller code.
         compact={k:v for k,v in facts.items() if k not in ("final_sha256","controller_sha256","native_controller_sha256")}
+        sides=bilateral_evidence(run,facts)
+        compact["side_evidence"]=sides
         model=evaluate_with_ollama(compact,availability)
         require(base.digest(path)==journal_hash and validate_archive(base,run,state)==facts["final_sha256"],
                 "Archive changed during evaluation")
-        report={"schema":TRAINING_SCHEMA,"created_utc":now(),"journal_sha256":journal_hash,"facts":facts,"local_ai":model}
+        report={"schema":TRAINING_SCHEMA,"created_utc":now(),"journal_sha256":journal_hash,"facts":facts,
+                "side_evidence":sides,"local_ai":model}
         record(target,report)
     evidence.say("AFTER-ACTION VERIFIED: "+run.name+"; winner="+facts["winner"]+"; turns=7; native rolls="+
                  str(facts["totals"]["native_rolls"])+"; observed dice receipts="+str(facts["observed_roll_receipts"])+
@@ -1568,6 +1620,65 @@ def reusable_training_status(root, recovery):
     receipt["comparison"] = state.get("comparison", {})
     return receipt
 
+
+def reusable_remote_summary(root,recovery):
+    # Read-only bounded reporting of verified ledger receipts and saved advisories.
+    # No game, recovery action, Ollama request, or saved-game mutation here.
+    import fcntl
+    folder=training_dir(root)
+    batches=training_batch_states(folder,recovery)
+    if not batches:return {"status":"not_started"}
+    status=reusable_training_status(root,recovery)
+    latest=next(state for _,state in batches if state["batch_id"]==status["batch_id"])
+    compact={k:v for k,v in status.items() if k!="comparison"}
+    lock=folder/".reusable-training.lock"
+    compact["workflow_lock_active"]=False
+    if lock.exists():
+        require(lock.is_file() and not lock.is_symlink(),"Unsafe training lock")
+        fd=os.open(lock,os.O_RDONLY|os.O_NOFOLLOW)
+        try:
+            try:fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError:compact["workflow_lock_active"]=True
+        finally:os.close(fd)
+    compact["recent_batches"]=[{
+        "batch_id":st["batch_id"],"status":st["status"],"stop_reason":st.get("stop_reason"),
+        "completed":len(st.get("completed",[])),
+        "wins":dict(Counter(r["winner"] for r in st.get("completed",[]))),
+        "local_evaluations":sum(r.get("local_ai")=="completed" for r in st.get("completed",[]))
+        } for _,st in batches[-3:]]
+    comparison=status.get("comparison",{})
+    compact["policies"]={scope:{policy:{k:metrics.get(k) for k in
+        ("games","german_wins","german_win_rate","mean_first_attack_turn","mean_first_capture_turn","local_ai_completed")}
+        for policy,metrics in results.items()}
+        for scope,results in comparison.items() if scope in ("session","cumulative_comparable")}
+    compact["recent_advisories"]=[]
+    # Show two recent verified reports. Old free-form reports remain intact;
+    # expose actual saved text, not invented side-specific conclusions.
+    for receipt in latest.get("completed",[])[-2:]:
+        name=receipt.get("campaign")
+        require(isinstance(name,str) and campaign_number(name) is not None,"Invalid report campaign identity")
+        path=folder/(name+".json")
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size<=262144,
+                "Missing or unsafe local report")
+        require(hashlib.sha256(path.read_bytes()).hexdigest()==receipt.get("report_sha256"),
+                "After-action report checksum changed")
+        report=recovery.read_json(path)
+        facts=report["facts"];model=report["local_ai"]
+        require(facts["campaign"]==name and facts["winner"]==receipt["winner"] and
+                facts["verified_turns"]==7 and facts["final_sha256"]==receipt["final_sha256"],
+                "Report differs from ledger receipt")
+        item={"campaign":name,"winner":facts["winner"],"status":model.get("status"),
+              "recovery_events":facts.get("recovery_events")}
+        if isinstance(model.get("bilateral"),dict):
+            # Bound text for the existing feedback transport.
+            item["sides"]={side:{key:str(val)[:200] for key,val in model["bilateral"].get(side,{}).items()
+                           if key in ("success","weakness","hypothesis")} for side in ("German","Soviet")}
+        elif isinstance(model.get("advisory"),str):
+            item["saved_advisory"]=model["advisory"][:700]
+        else:item["reason"]=model.get("reason")
+        compact["recent_advisories"].append(item)
+    return compact
+
 def reusable_training_stop(root, recovery):
     """Request safe stop of active reusable batch, never a global or stale stop."""
     batches = training_batch_states(training_dir(root), recovery)
@@ -1774,4 +1885,7 @@ def execute(args, evidence, base, recovery, anchor, anchor_sha, proof):
         evidence.say("REUSABLE TRAINING STOP: " + json.dumps(reusable_training_stop(args.root,recovery), separators=(",",":")))
         return 0
     require(action is None, "Unknown training command")
-    return execute_night030(args, evidence, base, recovery, anchor, anchor_sha, proof)
+    rc=execute_night030(args, evidence, base, recovery, anchor, anchor_sha, proof)
+    if args.inspect_only and rc==0:
+        evidence.say("REUSABLE TRAINING SUMMARY: "+json.dumps(reusable_remote_summary(args.root,recovery),separators=(",",":")))
+    return rc

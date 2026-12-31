@@ -1,16 +1,16 @@
 {
-  "release": "battle-for-moscow-reusable-training-031",
+  "release": "battle-for-moscow-day4-learning-032",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "173345bb24fba6425d3e79d73dd2ee2af8c56c31f22cca70e0cb2feef2bda7ba",
-      "sha256": "dfd01b3a46fd00ac70ffd412c3dff9de7e24d32871f3d838e46c2f1eafd72047",
+      "before": "dfd01b3a46fd00ac70ffd412c3dff9de7e24d32871f3d838e46c2f1eafd72047",
+      "sha256": "f66c01e5f93e2353619509a7ee04fe0533a7f2b05e9eb878cc7941aad9b13570",
       "encoding": "raw"
     },
     {
       "path": "Remote/athena_recovery.py",
-      "before": "311eef38c53e15211fa644f487282a208ab47125837d96e8d0d6f7386adf484c",
-      "sha256": "be5e09ded18928363e38a8a261d20f831c1976db1cbed34e282957f94ace2aad",
+      "before": "be5e09ded18928363e38a8a261d20f831c1976db1cbed34e282957f94ace2aad",
+      "sha256": "7a6431b894e9a1aca9325909d5a0258865b3752498402c972297211d6cc7f6a7",
       "encoding": "raw"
     }
   ]

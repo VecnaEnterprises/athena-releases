@@ -475,6 +475,67 @@ def execute(args,evidence,base,program):
     evidence.say("MILESTONE VERIFIED: native Turn 3 checkpoint reloaded. This is not a complete game.")
     return 0
 
+MAINTENANCE_ACTIONS=("startup-check","resolve-startup","ollama-health","retry-evaluation","resume-training","scheduler-status","crash-report")
+MUTATING_MAINTENANCE={"resolve-startup","retry-evaluation","resume-training"}
+
+def maintenance_receipt(result):
+    import zlib
+    print("ATHENA1_"+base64.urlsafe_b64encode(zlib.compress(json.dumps(result,separators=(",",":")).encode())).decode(),flush=True)
+
+def maintenance_startup(args,evidence,base,play):
+    (run,path,state),_,fresh=play.select_run(base,args.root/"Campaigns",sys.modules[__name__])
+    if fresh:return {"status":"no_pending_campaign","action_taken":False}
+    summary={"campaign":run.name,"completed_stage":state.get("completed_stage"),"last_event":redact(str(state.get("last_event","")))[:300],"action_taken":False}
+    if state.get("apply_intent") is not None or state.get("apply_started_stage")!=state.get("completed_stage"):
+        return {**summary,"status":"held_unresolved_apply"}
+    c,source,sha=play.check_history(base,run,state)
+    if c>=7 or state.get("player_source")!=str(source) or not isinstance(state.get("player_pid"),int):
+        return {**summary,"status":"no_matching_startup_player"}
+    system=play.scoped_reload_system(base,sys.modules[__name__],evidence,source)
+    system.environment()
+    if state["player_pid"] not in system.all_players():return {**summary,"status":"recorded_player_not_running"}
+    process=system.adopt(state["player_pid"])
+    folder=evidence.folder/"maintenance-startup";folder.mkdir()
+    attempted=set();phase=play.START_PHASE
+    for i in range(3):
+        report=folder/("probe-%d.txt"%i)
+        cmd=[str(system.java),"--add-modules","jdk.attach","-cp",str(system.jar),"athena.recovery.DialogProbeClient",str(process.pid),str(system.jar),str(report),str(source),str(c+1),phase,sha]
+        result=subprocess.run(cmd,capture_output=True,text=True,timeout=35)
+        if result.returncode or not report.is_file():raise Halt("Read-only startup probe failed")
+        value=report.read_text().strip();report.write_text(redact(value)+"\n")
+        if value.startswith("READY:"):return {**summary,"status":"ready","diagnostic":redact(value)[:500],"action_taken":bool(attempted)}
+        known=None
+        if value==SESSION_LOG_WAIT:known="optional_log"
+        elif c==0 and value.startswith("WAIT: Modal dialog") and "Label: Choose side;" in value and "Label: Join game as which side?;" in value and "Choices:  | German | Soviet |" in value:known="fresh_side"
+        if args.maintenance_action=="startup-check" or not known or known in attempted:
+            return {**summary,"status":"known_dialog" if known else "held_unknown_or_not_ready","dialog":known,"diagnostic":redact(value)[:500],"action_taken":bool(attempted)}
+        attempted.add(known)
+        if known=="optional_log":resolve_session_log(system,process,source,str(c+1),phase,sha,folder)
+        else:resolve_fresh_setup(system,process,source,str(c+1),phase,sha,folder)
+        time.sleep(2)
+    return {**summary,"status":"held_after_bounded_resolution","action_taken":bool(attempted)}
+
+def scheduler_maintenance_status():
+    label="com.athena.battle-for-moscow.nightly"
+    p=Path.home()/"Library/LaunchAgents"/(label+".plist")
+    result=subprocess.run(["/bin/launchctl","print","gui/%d/%s"%(os.getuid(),label)],capture_output=True,text=True,timeout=10)
+    folder=Path.home()/"Library/Application Support/AthenaScheduler/receipts"
+    latest=None
+    if folder.is_dir() and not folder.is_symlink():
+        files=sorted(x for x in folder.glob("*.json") if x.is_file() and not x.is_symlink() and x.stat().st_size<=262144)
+        if files:
+            r=read_json(files[-1])
+            latest={k:r.get(k) for k in ("night","state","window_start","deadline","attempts","return_code","finished_utc","final_status_error","error")}
+    return {"installed":p.is_file() and not p.is_symlink(),"loaded":result.returncode==0,"latest_receipt":latest}
+
+def maintenance_readonly(args,play):
+    action=args.maintenance_action;recovery=sys.modules[__name__]
+    if action=="ollama-health":return {"ollama":play.ollama_status(),"evaluation_queue":play.evaluation_queue_status(args.root,recovery),"evaluation_timeout_seconds":210}
+    if action=="scheduler-status":return {**scheduler_maintenance_status(),"training":play.reusable_training_status(args.root,recovery)}
+    if action=="crash-report":return {"reliability":play.reliability_summary(args.root),"training":play.reusable_training_status(args.root,recovery)}
+    return None
+
+
 def parse_request(argv=None):
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root",type=Path,default=DEFAULT_ROOT)
@@ -489,7 +550,16 @@ def parse_request(argv=None):
     window=ap.add_mutually_exclusive_group()
     window.add_argument("--training-minutes",type=int)
     window.add_argument("--training-until",help="ISO 8601 deadline with explicit UTC offset.")
+    ap.add_argument("--maintenance-action",choices=MAINTENANCE_ACTIONS)
+    ap.add_argument("--approved-maintenance",action="store_true")
     args=ap.parse_args(argv);args.root=args.root.expanduser().resolve()
+    if args.maintenance_action:
+        if args.root!=DEFAULT_ROOT.resolve() or args.training_action or args.approved_training or args.training_minutes is not None or args.training_until is not None or args.reload_final or args.approved_remote_resume or args.inspect_only or args.policy!="ollama":
+            ap.error("Maintenance must be a fixed standalone Athena action")
+        if args.approved_maintenance!=(args.maintenance_action in MUTATING_MAINTENANCE):
+            ap.error("Maintenance authorization mismatch")
+        return args
+    if args.approved_maintenance:ap.error("Maintenance action required")
     if args.training_action is None:
         if args.approved_training or args.training_minutes is not None or args.training_until is not None:
             ap.error("Training authorization and window require an explicit training action.")
@@ -522,6 +592,14 @@ def main():
     tests=args.root/"Tests"
     if not tests.is_dir():
         print("STOP: Tests directory not found:",tests,file=sys.stderr);return 1
+    if args.maintenance_action in ("ollama-health","scheduler-status","crash-report"):
+        try:
+            import athena_play
+            maintenance_receipt({"ok":True,**maintenance_readonly(args,athena_play)})
+            return 0
+        except Exception as exc:
+            maintenance_receipt({"ok":False,"error":redact(str(exc))[:400]})
+            return 1
     # Status and stop only access the reusable training ledger or a single
     # batch-scoped marker. They must not wait on the long-running game locks,
     # load the native engine, touch saved games, or run a recovery action.
@@ -558,8 +636,20 @@ def main():
                 try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 except BlockingIOError:raise Halt("Another Athena run is still active. Do not interrupt or start a second workflow.")
             base,program=load_base(args.root)
-            rc=execute(args,evidence,base,program)
+            if args.maintenance_action:
+                import athena_play
+                if args.maintenance_action in ("startup-check","resolve-startup"):
+                    result=maintenance_startup(args,evidence,base,athena_play);rc=0
+                elif args.maintenance_action=="retry-evaluation":
+                    result=athena_play.retry_deferred_evaluation(args,base,sys.modules[__name__]);rc=0
+                else:
+                    args.training_action="start";args.approved_training=True;args.approved_remote_resume=True;args.training_minutes=60
+                    rc=execute(args,evidence,base,program)
+                    result=athena_play.reusable_training_status(args.root,sys.modules[__name__])
+                maintenance_receipt({"ok":rc==0,**result})
+            else:rc=execute(args,evidence,base,program)
     except (Exception,KeyboardInterrupt) as e:
+        if args.maintenance_action:maintenance_receipt({"ok":False,"error":redact(str(e) or type(e).__name__)[:400]})
         evidence.say("STOP: "+(str(e) or type(e).__name__))
         evidence.record(status="stopped",error=str(e) or type(e).__name__)
     finally:

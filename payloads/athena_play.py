@@ -1235,12 +1235,13 @@ def evaluate_with_ollama(facts,availability):
             "model":model,"system":task,"format":"json",
             "prompt":json.dumps(facts,sort_keys=True,separators=(",",":")),
             "stream":False,"options":{"temperature":0.2,"num_predict":400,"num_ctx":4096},
-            "keep_alive":0},timeout=120)
+            "keep_alive":0},timeout=210)
         response=result.get("response")
         require(result.get("done") is True and isinstance(response,str) and response.strip(),
                 "Incomplete local AI evaluation")
         sides=bilateral_advisory(response)
-        return {"status":"completed","model":model,"identity":"Athena",
+        return {"status":"completed" if sides else "failed","model":model,"identity":"Athena",
+                "reason":None if sides else "unstructured_bilateral_review",
                 "advisory":response.strip()[:2400],"bilateral":sides,
                 "analysis_format":"structured" if sides else "raw_unverified_format",
                 "evaluation_tokens":result.get("eval_count")}
@@ -1329,6 +1330,12 @@ def prior_review_context(folder,recovery,current_name):
         require(hashlib.sha256(p.read_bytes()).hexdigest()==receipt.get("report_sha256"),"Prior review report checksum changed")
         report=recovery.read_json(p);facts=report["facts"];model=report["local_ai"]
         require(facts["campaign"]==name and facts["winner"]==receipt["winner"] and facts["verified_turns"]==7 and facts["final_sha256"]==receipt["final_sha256"],"Prior review evidence mismatch")
+        if model.get("status")!="completed":
+            retry=folder/"EvaluationRetries"/(name+".json")
+            if retry.is_file() and not retry.is_symlink() and not retry.parent.is_symlink() and retry.stat().st_size<=262144:
+                r=recovery.read_json(retry)
+                require(r.get("campaign")==name and r.get("report_sha256")==receipt["report_sha256"] and r.get("final_sha256")==facts["final_sha256"],"Retry context mismatch")
+                model=r["local_ai"]
         if model.get("status")!="completed" or not isinstance(model.get("bilateral"),dict):continue
         sides=bilateral_advisory(json.dumps(model["bilateral"]))
         if sides is None:continue
@@ -1732,6 +1739,66 @@ def training_batch_states(folder, recovery):
         batches.append((p, state))
     return sorted(batches, key=lambda pair: (pair[1].get("created_utc", ""), pair[0].name))
 
+
+def deferred_evaluations(root,recovery):
+    """Derive a retry queue from verified, immutable ledger-linked reports."""
+    folder=training_dir(root)
+    pending=[];recovered=0;seen=set()
+    retry_dir=folder/"EvaluationRetries"
+    require(not retry_dir.is_symlink(),"Unsafe evaluation retry directory")
+    for _,batch in training_batch_states(folder,recovery):
+        for receipt in batch.get("completed",[]):
+            if receipt.get("local_ai")=="completed":continue
+            name=receipt.get("campaign")
+            require(isinstance(name,str) and campaign_number(name) is not None and name not in seen,"Invalid or duplicate deferred campaign")
+            seen.add(name)
+            p=folder/(name+".json")
+            require(p.is_file() and not p.is_symlink() and p.stat().st_size<=262144,"Unsafe deferred report")
+            require(hashlib.sha256(p.read_bytes()).hexdigest()==receipt["report_sha256"],"Deferred report checksum changed")
+            report=recovery.read_json(p)
+            facts=report["facts"]
+            require(facts["campaign"]==name and facts["winner"]==receipt["winner"] and facts["verified_turns"]==7 and facts["final_sha256"]==receipt["final_sha256"] and report["local_ai"]["status"]==receipt["local_ai"],"Deferred report evidence differs")
+            sidecar=retry_dir/(name+".json")
+            require(not sidecar.is_symlink(),"Unsafe evaluation retry receipt")
+            if sidecar.exists():
+                require(sidecar.is_file() and sidecar.stat().st_size<=262144,"Unsafe evaluation retry receipt")
+                r=recovery.read_json(sidecar)
+                require(r.get("campaign")==name and r.get("report_sha256")==receipt["report_sha256"] and r.get("final_sha256")==receipt["final_sha256"],"Evaluation retry identity differs")
+                if r["local_ai"].get("status")=="completed" and bilateral_advisory(json.dumps(r["local_ai"].get("bilateral"))) is not None:
+                    recovered+=1;continue
+            pending.append((receipt,report))
+    return pending,recovered
+
+def evaluation_queue_status(root,recovery):
+    pending,recovered=deferred_evaluations(root,recovery)
+    return {"pending":len(pending),"recovered":recovered,
+            "oldest_pending":pending[0][0]["campaign"] if pending else None}
+
+def retry_deferred_evaluation(args,base,recovery):
+    """Caller holds both native workflow locks. Never replays or edits a game."""
+    pending,recovered=deferred_evaluations(args.root,recovery)
+    if not pending:return {"status":"nothing_pending","recovered":recovered}
+    availability=ollama_status()
+    if availability["status"]!="available":return {"status":"waiting_for_ollama","availability":availability,"pending":len(pending)}
+    receipt,report=pending[0];name=receipt["campaign"]
+    folder=training_dir(args.root);run=args.root/"Campaigns"/name
+    path,state=journal_for(run,recovery)
+    require(report["facts"]==training_facts(base,run,state) and report["journal_sha256"]==base.digest(path),"Retry requires verified original archive")
+    facts=report["facts"]
+    compact={k:v for k,v in facts.items() if k not in ("final_sha256","controller_sha256","native_controller_sha256")}
+    compact["side_evidence"]=report.get("side_evidence") or bilateral_evidence(run,facts)
+    compact["prior_review_hypotheses"]=report.get("prior_review_context",[])
+    model=evaluate_with_ollama(compact,availability)
+    require(base.digest(path)==report["journal_sha256"] and validate_archive(base,run,state)==receipt["final_sha256"],"Archive changed during retry")
+    retry_dir=folder/"EvaluationRetries"
+    require(not retry_dir.is_symlink(),"Unsafe retry directory")
+    retry_dir.mkdir(mode=0o700,exist_ok=True)
+    target=retry_dir/(name+".json")
+    require(not target.is_symlink(),"Unsafe retry receipt")
+    prior=recovery.read_json(target) if target.exists() else {}
+    record(target,{"campaign":name,"report_sha256":receipt["report_sha256"],"final_sha256":receipt["final_sha256"],"updated_utc":now(),"attempts":int(prior.get("attempts",0))+1,"local_ai":model})
+    return {"campaign":name,"status":model["status"],"reason":model.get("reason"),**evaluation_queue_status(args.root,recovery)}
+
 def reusable_training_status(root, recovery):
     batches = training_batch_states(training_dir(root), recovery)
     active = [(p, s) for p, s in batches if s["status"] == "running"]
@@ -1784,6 +1851,7 @@ def reusable_remote_summary(root,recovery):
     compact["reliability_session"]=reliability_summary(root,names)
     compact["reliability_cumulative"]=reliability_summary(root)
     if "empirical_monte_carlo" in comparison:compact["empirical_monte_carlo"]=comparison["empirical_monte_carlo"]
+    compact["evaluation_queue"]=evaluation_queue_status(root,recovery)
     compact["recent_advisories"]=[]
     # Show two recent verified reports. Old free-form reports remain intact;
     # expose actual saved text, not invented side-specific conclusions.
@@ -1800,6 +1868,12 @@ def reusable_remote_summary(root,recovery):
         require(facts["campaign"]==name and facts["winner"]==receipt["winner"] and
                 facts["verified_turns"]==7 and facts["final_sha256"]==receipt["final_sha256"],
                 "Report differs from ledger receipt")
+        if model.get("status")!="completed":
+            retry=folder/"EvaluationRetries"/(name+".json")
+            if retry.is_file() and not retry.is_symlink() and not retry.parent.is_symlink() and retry.stat().st_size<=262144:
+                r=recovery.read_json(retry)
+                require(r.get("campaign")==name and r.get("report_sha256")==receipt["report_sha256"] and r.get("final_sha256")==facts["final_sha256"],"Retry advisory identity mismatch")
+                if r["local_ai"].get("status")=="completed":model=r["local_ai"]
         item={"campaign":name,"winner":facts["winner"],"status":model.get("status"),
               "recovery_events":facts.get("recovery_events")}
         if isinstance(model.get("bilateral"),dict):
@@ -1911,14 +1985,19 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
             require(recovery.read_json(legacy).get("status") != "running", "Legacy batch is still running")
         (run, _, pending), archives, fresh = select_run(base, parent, recovery)
         first = campaign_number(run.name)
-        require(fresh and pending is None and first >= NIGHT030_FIRST and
+        resume_pending = not fresh and getattr(args,"maintenance_action",None)=="resume-training"
+        if resume_pending:
+            require(pending.get("apply_intent") is None and pending.get("apply_started_stage")==pending.get("completed_stage"),"Unresolved apply: automatic resume held")
+            prior_batch=histories[-1][1] if histories else {}
+            policy="baseline" if first%2==0 else "candidate"
+            require(prior_batch.get("status")=="stopped" and prior_batch.get("current_campaign")==run.name and prior_batch.get("current_policy")==policy and pending.get("native_controller_sha256")==({"baseline":BASELINE_NATIVE_SHA,"candidate":CANDIDATE_NATIVE_SHA}[policy]),"No matching stopped batch and pinned policy for this checkpoint")
+        require((fresh and pending is None or resume_pending) and first >= NIGHT030_FIRST and
                 set(archives) == {campaign_name(i) for i in range(1, first)},
                 "Expected contiguous verified archives and no unresolved campaign")
         verify_archives(base, parent, recovery, archives)
         paths, hashes = night030_inputs(root, base)
         prior = reusable_prior_rows(args, base, recovery, folder, legacy, histories)
         availability = ollama_status()
-        require(availability["status"] == "available", "Local Ollama reviewer unavailable; no game launched")
         require(shutil.disk_usage(root).free >= 5*1024**3, "Less than 5 GiB free; no game launched")
         # Preflight time counts against the requested deadline.
         duration = (datetime.datetime.fromisoformat(deadline) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
@@ -1936,8 +2015,12 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
                  "status": "running", "prior_verified": len(archives), "completed": [],
                  "current_campaign": None, "current_policy": None, "strategy_hashes": hashes,
                  "comparison": training_progress(prior, rows)}
+        if resume_pending:state["resumed_from_batch"]=prior_batch["batch_id"]
         record(ledger, state)
         def finish(status, reason):
+            if status=="completed" and duration-(time.monotonic()-start)>=270 and not (batch/"STOP_AFTER_GAME").exists() and not (folder/"STOP_AFTER_GAME").exists():
+                try:evidence.say("DEFERRED EVALUATION RETRY: "+json.dumps(retry_deferred_evaluation(args,base,recovery),separators=(",",":")))
+                except Exception as exc:evidence.say("DEFERRED EVALUATION RETRY HELD: "+str(exc)[:200])
             record(ledger, state, status=status, stop_reason=reason, completed_utc=now(),
                    elapsed_seconds=round(time.monotonic()-start,1),
                    comparison=training_progress(prior, rows))
@@ -1966,12 +2049,12 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
                 n = first+i
                 policy = "baseline" if n % 2 == 0 else "candidate"
                 (expected, _, pending), previous, is_fresh = select_run(base, parent, recovery)
-                require(is_fresh and pending is None and expected.name == campaign_name(n) and
+                require((is_fresh and pending is None or (resume_pending and i==0 and not is_fresh and pending.get("apply_intent") is None and pending.get("apply_started_stage")==pending.get("completed_stage"))) and expected.name == campaign_name(n) and
                         set(previous) == {campaign_name(j) for j in range(1,n)},
                         "Unexpected unresolved or missing campaign; no replay")
                 verify_archives(base, parent, recovery, archives)
                 paths, hashes = night030_inputs(root, base)
-                require(ollama_status()["status"] == "available", "Local Ollama reviewer unavailable")
+                availability = ollama_status()
                 # Recheck both time and stop after the potentially expensive archive validation.
                 if stop.exists() or global_stop.exists():
                     finish("stopped_at_boundary", "stop requested during preflight")
@@ -2006,8 +2089,7 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
                        comparison=training_progress(prior,rows))
                 evidence.say("REUSABLE TRAINING PROGRESS: " + str(len(state["completed"])) + " verified; winner=" + receipt["winner"])
                 if receipt["local_ai"] != "completed":
-                    finish("stopped_at_boundary", "local evaluation incomplete")
-                    return 0
+                    evidence.say("EVALUATION DEFERRED: " + expected.name + "; verified game retained; training continues")
             finish("completed", "safety game-count cap")
             return 0
         except BaseException as exc:

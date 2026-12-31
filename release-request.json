@@ -1,16 +1,10 @@
 {
-  "release": "battle-for-moscow-day4-learning-032",
+  "release": "battle-for-moscow-day5-reliability-033",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "dfd01b3a46fd00ac70ffd412c3dff9de7e24d32871f3d838e46c2f1eafd72047",
-      "sha256": "f66c01e5f93e2353619509a7ee04fe0533a7f2b05e9eb878cc7941aad9b13570",
-      "encoding": "raw"
-    },
-    {
-      "path": "Remote/athena_recovery.py",
-      "before": "be5e09ded18928363e38a8a261d20f831c1976db1cbed34e282957f94ace2aad",
-      "sha256": "7a6431b894e9a1aca9325909d5a0258865b3752498402c972297211d6cc7f6a7",
+      "before": "f66c01e5f93e2353619509a7ee04fe0533a7f2b05e9eb878cc7941aad9b13570",
+      "sha256": "da2eaadfdc2b81ec6ef8fe9f14bfcd968d6d56d8f52a1d39f0327e17880f39d9",
       "encoding": "raw"
     }
   ]

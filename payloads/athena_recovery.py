@@ -537,6 +537,19 @@ def main():
         except Exception as exc:
             print("STOP: "+str(exc),file=sys.stderr)
             return 1
+    # The already authorized legacy read-only inspect command can also
+    # report an active reusable batch without taking the native workflow locks.
+    # This branch reads only the bounded training ledger; no native action.
+    if args.inspect_only and args.training_action is None:
+        try:
+            import athena_play
+            summary=athena_play.reusable_remote_summary(args.root,sys.modules[__name__])
+            if summary.get("status")=="running":
+                print("REUSABLE TRAINING SUMMARY: "+json.dumps(summary,separators=(",",":")))
+                return 0
+        except Exception as exc:
+            print("STOP: training status integrity check: "+str(exc),file=sys.stderr)
+            return 1
     evidence=Evidence(tests);rc=1
     try:
         # Lock both prior entrypoints to prevent overlap with the existing workflow.

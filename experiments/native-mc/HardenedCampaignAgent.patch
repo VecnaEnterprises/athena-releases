@@ -1,0 +1,43 @@
+--- HardenedCampaignAgent.java
++++ HardenedCampaignAgent.java
+@@ -504,8 +504,31 @@
+             if(f.equals("Soviet")&&distance<=2)value+=12;
+             return value;
+         }
++        // Experimental one-step candidate ranking only. The pinned native
++        // module supplies outcome labels at runtime; no result table is embedded.
++        // Utility weights are hypotheses, not rule changes or measured improvements.
++        int[] sampledCombatAdjustments(String faction)throws Exception{
++            String[] nativeRows=val(prop(s.g,s.game,"CRT")).split(":",-1);
++            need(nativeRows.length==36,"Native result property unavailable; do not use candidate");
++            Map<String,Double> utility=Map.of("NE",0.0,"DR",2.0,"DRL",4.0,"AL",-5.0,"DE",6.0,"EX",-1.0);
++            int[] adjustments=new int[7];
++            double risk=faction.equals("Soviet")?4.0:2.0;
++            for(int odds=1;odds<=6;odds++){
++                double[] outcomes=new double[6];
++                for(int die=0;die<6;die++){
++                    Double u=utility.get(nativeRows[(odds-1)*6+die]);
++                    need(u!=null,"Unknown native outcome label");
++                    outcomes[die]=u;
++                }
++                var estimate=MonteCarloCombatScorer.estimate(outcomes,2048,20261231L,risk);
++                adjustments[odds]=(int)Math.round(3*estimate.score());
++            }
++            return adjustments;
++        }
+         List<FullTurnAgent.Battle> plan(Board b,String phase)throws Exception{
+             s.noCombat(b);var occ=grid.occupants(b);var candidates=new ArrayList<RankedBattle>();String f=side(phase);
++            int[] sampled=sampledCombatAdjustments(f);
++            s.report("MC EXPERIMENT: "+phase+"; 2048 samples per native outcome row; risk-adjusted candidate ranking; no change to native rolls");
+             for(Piece d:b.units())if(boardHex(d)&&!d.faction().equals(f)&&!grid.markerAt(b,grid.at(d))){
+                 var ids=grid.neighbors(grid.at(d)).stream().map(h->occ.get(h.label())).filter(p->p!=null&&p.faction().equals(f)&&
+                     !p.hex().equals(MOSCOW)&&!grid.markerAt(b,grid.at(p))).map(Piece::id).sorted().toList();
+@@ -519,7 +542,7 @@
+                     Odds o=oddsDetail(b,d,part);
+                     if(o.rules()<2||o.rules()!=o.nativeExpected())continue;
+                     if(f.equals("Soviet")&&moscowDistances.get(d.hex())>3&&o.rules()<3)continue;
+-                    int priority=attackPriority(b,d,part,o,f);
++                    int priority=attackPriority(b,d,part,o,f)+sampled[o.rules()];
+                     candidates.add(new RankedBattle(new FullTurnAgent.Battle(d.id(),List.copyOf(part),o.rules()),priority));
+                 }
+             }

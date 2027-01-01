@@ -1,0 +1,29 @@
+--- HardenedCampaignAgent.java
++++ HardenedCampaignAgent.java
+@@ -504,8 +504,17 @@
+             if(f.equals("Soviet")&&distance<=2)value+=12;
+             return value;
+         }
++        // Experimental exact one-step candidate ranking. Native labels are
++        // still supplied at runtime; no native die roll or rules are changed.
++        int[] exactCombatAdjustments(String faction)throws Exception{
++            String[] nativeRows=val(prop(s.g,s.game,"CRT")).split(":",-1);
++            need(nativeRows.length==36,"Native result property unavailable; do not use candidate");
++            return ExactCombatScorer.phaseAdjustments(nativeRows,faction);
++        }
+         List<FullTurnAgent.Battle> plan(Board b,String phase)throws Exception{
+             s.noCombat(b);var occ=grid.occupants(b);var candidates=new ArrayList<RankedBattle>();String f=side(phase);
++            int[] exact=exactCombatAdjustments(f);
++            s.report("EXACT EXPERIMENT: "+phase+"; six native outcomes per row; risk-adjusted candidate ranking; no change to native rolls");
+             for(Piece d:b.units())if(boardHex(d)&&!d.faction().equals(f)&&!grid.markerAt(b,grid.at(d))){
+                 var ids=grid.neighbors(grid.at(d)).stream().map(h->occ.get(h.label())).filter(p->p!=null&&p.faction().equals(f)&&
+                     !p.hex().equals(MOSCOW)&&!grid.markerAt(b,grid.at(p))).map(Piece::id).sorted().toList();
+@@ -519,7 +528,7 @@
+                     Odds o=oddsDetail(b,d,part);
+                     if(o.rules()<2||o.rules()!=o.nativeExpected())continue;
+                     if(f.equals("Soviet")&&moscowDistances.get(d.hex())>3&&o.rules()<3)continue;
+-                    int priority=attackPriority(b,d,part,o,f);
++                    int priority=attackPriority(b,d,part,o,f)+exact[o.rules()];
+                     candidates.add(new RankedBattle(new FullTurnAgent.Battle(d.id(),List.copyOf(part),o.rules()),priority));
+                 }
+             }

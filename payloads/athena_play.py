@@ -1580,6 +1580,52 @@ NIGHT030_LIMIT=120
 NIGHT030_FIRST=32
 NIGHT030_BATCH="batch-overnight-030"
 CANDIDATE_NATIVE_SHA=JAR_SHA
+# Isolated Day Six trial: G2 remains fixed for both Soviet policies.
+STANDARD_PROFILE="german-g2"
+SOVIET_PROFILE="soviet-s1"
+S1_NATIVE_SHA="1dd0c4e78b9b30e7d66c2c93eb66978c3769e9cfce16dde50b6de12e716f9027"
+S1_TRIAL_TARGET=20
+
+def profile_hashes(profile):
+    if profile==STANDARD_PROFILE:
+        return {"baseline":BASELINE_NATIVE_SHA,"candidate":CANDIDATE_NATIVE_SHA}
+    require(profile==SOVIET_PROFILE,"Unknown training profile")
+    return {"baseline":CANDIDATE_NATIVE_SHA,"candidate":S1_NATIVE_SHA}
+
+def profile_labels(profile):
+    if profile==STANDARD_PROFILE:return {"baseline":"German original / Soviet S0","candidate":"German G2 / Soviet S0"}
+    require(profile==SOVIET_PROFILE,"Unknown training profile")
+    return {"baseline":"German G2 / Soviet S0","candidate":"German G2 / Soviet S1"}
+
+def ledger_profile(state):
+    profile=state.get("training_profile",STANDARD_PROFILE)
+    require(profile in (STANDARD_PROFILE,SOVIET_PROFILE),"Unknown training ledger profile")
+    if profile==SOVIET_PROFILE:
+        require(state.get("strategy_hashes")==profile_hashes(profile),"Soviet trial ledger policy hash mismatch")
+    return profile
+
+def training_inputs(root,base,profile):
+    if profile==STANDARD_PROFILE:return night030_inputs(root,base)
+    hashes=profile_hashes(profile)
+    remote=root/"Remote"
+    paths={"baseline":remote/"AthenaNextTurn.jar",
+           "candidate":remote/"Experiments"/"AthenaNextTurn-S1-EXPERIMENTAL.jar"}
+    for name,p in paths.items():
+        require(p.is_relative_to(remote),"Trial policy outside Remote")
+        for part in (p,*[q for q in p.parents if q.is_relative_to(root)]):
+            require(not part.is_symlink(),"Unsafe native trial policy path")
+        require(p.is_file() and base.digest(p)==hashes[name],"Pinned S1 trial "+name+" JAR missing or changed; no game launched")
+    return paths,hashes
+
+def trial_policy(profile,n,prior,rows):
+    if profile==STANDARD_PROFILE:return "baseline" if n%2==0 else "candidate"
+    require(profile==SOVIET_PROFILE,"Unknown training profile")
+    counts={k:len(prior[k])+len(rows[k]) for k in ("baseline","candidate")}
+    require(max(counts.values())<=S1_TRIAL_TARGET and abs(counts["baseline"]-counts["candidate"])<=1,
+            "Invalid or imbalanced Soviet trial history")
+    require(min(counts.values())<S1_TRIAL_TARGET,"S1 trial complete; review before extending")
+    return "baseline" if counts["baseline"]<=counts["candidate"] else "candidate"
+
 def night030_policy(n):
     require(type(n) is int and NIGHT030_FIRST<=n<NIGHT030_FIRST+NIGHT030_LIMIT,"Night 030 campaign range")
     return "baseline" if (n-NIGHT030_FIRST)%2==0 else "candidate"
@@ -1604,14 +1650,18 @@ def night030_row(args,base,recovery,folder,receipt,native_sha):
     require(report["facts"]==f and report["journal_sha256"]==base.digest(jp) and f["final_sha256"]==receipt["final_sha256"] and
             f["native_controller_sha256"]==native_sha and f["winner"]==receipt["winner"] and f["verified_turns"]==7,
             "Verified overnight report disagrees with saved campaign")
-    G=[];A=[];M=[]
+    G=[];A=[];M=[];soviet_attacks=0;soviet_low_odds=0
     for i in range(1,8):
         text=(source_for(run,i).parent/"report.txt").read_text(encoding="utf-8")
         G.append(sum(x.startswith("STRATEGY MOVE: German ") for x in text.splitlines()))
         attacks=re.findall(r"^STRATEGY ATTACK: German combat target=(\d+) odds=(\d+) score=-?\d+ attackers=\d+$",text,re.M)
         A.append(len(attacks));M.append(sum(h=="1103" for h,o in attacks))
+        planned=re.findall(r"^STRATEGY ATTACK: Soviet combat target=\d+ odds=(\d+) score=-?\d+ attackers=\d+$",text,re.M)
+        soviet_attacks+=len(planned);soviet_low_odds+=sum(int(o)<=2 for o in planned)
     return {"n":campaign_number(name),"winner":f["winner"],"german_moves":G,"german_attacks":A,"moscow_attacks":M,
-            "rolls":f["totals"]["native_rolls"],"captures":f["moscow_control_events"],"local_ai":report["local_ai"]["status"]}
+            "rolls":f["totals"]["native_rolls"],"captures":f["moscow_control_events"],"local_ai":report["local_ai"]["status"],
+            "soviet_planned_attacks":soviet_attacks,"soviet_planned_low_odds":soviet_low_odds,
+            "elapsed_seconds":f.get("elapsed_seconds"),"recovery_events":f.get("recovery_events")}
 def night030_comparison(prior,rows):
     # Keep compact final feedback: counts and means, rather than per-game
     # arrays. Full game IDs, metrics, checksums and reports remain in ledger.
@@ -1633,7 +1683,9 @@ def night030_compact(state):
         "completed":len(state.get("completed",[])),
         "baseline_games":sum(x.get("policy")=="baseline" for x in state.get("completed",[])),
         "candidate_games":sum(x.get("policy")=="candidate" for x in state.get("completed",[])),
-        "local_evaluations":sum(x.get("local_ai")=="completed" for x in state.get("completed",[]))}
+        "local_evaluations":sum(x.get("local_ai")=="completed" for x in state.get("completed",[])),
+        **({"training_profile":ledger_profile(state),"policy_labels":profile_labels(ledger_profile(state))}
+           if "training_profile" in state else {})}
 def night030_inspect(args,evidence,base,recovery,anchor,anchor_sha,proof):
     status=execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof)
     if status!=0:return status
@@ -1780,6 +1832,7 @@ def training_batch_states(folder, recovery):
                 "Training batch identity mismatch")
         require(state.get("status") in ("running", "completed", "stopped", "stopped_at_boundary"),
                 "Unknown training batch status")
+        ledger_profile(state)
         batches.append((p, state))
     return sorted(batches, key=lambda pair: (pair[1].get("created_utc", ""), pair[0].name))
 
@@ -1843,12 +1896,18 @@ def retry_deferred_evaluation(args,base,recovery):
     record(target,{"campaign":name,"report_sha256":receipt["report_sha256"],"final_sha256":receipt["final_sha256"],"updated_utc":now(),"attempts":int(prior.get("attempts",0))+1,"local_ai":model})
     return {"campaign":name,"status":model["status"],"reason":model.get("reason"),**evaluation_queue_status(args.root,recovery)}
 
-def reusable_training_status(root, recovery):
+def reusable_training_status(root, recovery, profile=None):
     batches = training_batch_states(training_dir(root), recovery)
     active = [(p, s) for p, s in batches if s["status"] == "running"]
     require(len(active) <= 1, "Multiple running batch ledgers; review required")
+    scope={}
+    if profile is not None:
+        profile_hashes(profile)
+        scope={"training_profile":profile,"other_profile_running":any(ledger_profile(s)!=profile for _,s in active)}
+        batches=[(p,s) for p,s in batches if ledger_profile(s)==profile]
+        active=[(p,s) for p,s in active if ledger_profile(s)==profile]
     if not batches:
-        return {"status": "not_started"}
+        return {"status": "not_started",**scope}
     p, state = active[0] if active else batches[-1]
     receipt = night030_compact(state)
     receipt["deadline_utc"] = state["deadline_utc"]
@@ -1857,6 +1916,7 @@ def reusable_training_status(root, recovery):
     receipt["stop_requested"] = marker.is_file()
     receipt["wins"] = dict(Counter(r["winner"] for r in state["completed"]))
     receipt["comparison"] = state.get("comparison", {})
+    receipt.update(scope)
     return receipt
 
 
@@ -1881,6 +1941,7 @@ def reusable_remote_summary(root,recovery):
         finally:os.close(fd)
     compact["recent_batches"]=[{
         "batch_id":st["batch_id"],"status":st["status"],"stop_reason":st.get("stop_reason"),
+        "training_profile":ledger_profile(st),
         "completed":len(st.get("completed",[])),
         "wins":dict(Counter(r["winner"] for r in st.get("completed",[]))),
         "local_evaluations":sum(r.get("local_ai")=="completed" for r in st.get("completed",[]))
@@ -1895,6 +1956,7 @@ def reusable_remote_summary(root,recovery):
     compact["reliability_session"]=reliability_summary(root,names)
     compact["reliability_cumulative"]=reliability_summary(root)
     if "empirical_monte_carlo" in comparison:compact["empirical_monte_carlo"]=comparison["empirical_monte_carlo"]
+    if "soviet_trial" in comparison:compact["soviet_trial"]=comparison["soviet_trial"]
     compact["evaluation_queue"]=evaluation_queue_status(root,recovery)
     compact["recent_advisories"]=[]
     # Show two recent verified reports. Old free-form reports remain intact;
@@ -2005,31 +2067,93 @@ def empirical_monte_carlo(prior,rows,replicates=1024,seed=73519):
             "fraction_resamples_candidate_higher":round(sum(y>x for x,y in zip(a,b))/replicates,4),
             "method":"Independent empirical whole-game bootstrap; not independent Soviet candidate, not native move simulation, not strategy promotion."}
 
-def training_progress(prior, rows):
+def training_progress(prior, rows, profile=STANDARD_PROFILE):
     result = night030_comparison(prior, rows)
     result["session"] = result.pop("overnight")
-    result["empirical_monte_carlo"]=empirical_monte_carlo(prior,rows)
+    if profile==STANDARD_PROFILE:result["empirical_monte_carlo"]=empirical_monte_carlo(prior,rows)
+    if profile==SOVIET_PROFILE:
+        from math import sqrt
+        def stats(entries):
+            n=len(entries);w=sum(r["winner"]=="Soviet" for r in entries)
+            if not n:return {"games":0,"soviet_wins":0,"soviet_win_rate":None,"wilson_95":None}
+            rate=w/n;z=1.959963984540054
+            center=(rate+z*z/(2*n))/(1+z*z/n)
+            margin=z*sqrt(rate*(1-rate)/n+z*z/(4*n*n))/(1+z*z/n)
+            elapsed=[r.get("elapsed_seconds") for r in entries]
+            return {"games":n,"soviet_wins":w,"soviet_win_rate":round(rate,4),
+                    "wilson_95":[round(max(0,center-margin),4),round(min(1,center+margin),4)],
+                    "games_with_german_capture":sum(any(c["side"]=="German" for c in r["captures"]) for r in entries),
+                    "games_with_soviet_recapture":sum(any(c["side"]=="Soviet" for c in r["captures"]) for r in entries),
+                    "mean_campaign_seconds":round(sum(elapsed)/n,1) if all(type(x) in (int,float) for x in elapsed) else None,
+                    "planned_soviet_attacks":sum(r["soviet_planned_attacks"] for r in entries) if all("soviet_planned_attacks" in r for r in entries) else None,
+                    "planned_soviet_low_odds":sum(r["soviet_planned_low_odds"] for r in entries) if all("soviet_planned_low_odds" in r for r in entries) else None}
+        cohort={k:stats(prior[k]+rows[k]) for k in ("baseline","candidate")}
+        x,y=(cohort[k]["soviet_win_rate"] for k in ("baseline","candidate"))
+        result["soviet_trial"]={"target_per_policy":S1_TRIAL_TARGET,"policies":profile_labels(profile),
+            "cohorts":cohort,"soviet_win_rate_delta":round(y-x,4) if x is not None and y is not None else None,
+            "target_reached":all(v["games"]==S1_TRIAL_TARGET for v in cohort.values()),
+            "smoke_pair_complete":all(v["games"]>=1 for v in cohort.values()),
+            "limits":"Independent native dice; descriptive Wilson intervals; planned attacks not necessarily executed; no automatic promotion."}
     return result
 
-def reusable_prior_rows(args, base, recovery, folder, legacy, histories):
-    # Include all compatible receipts from previous batches, without changing
-    # their reports or comparing duplicate game IDs.
-    prior = {"baseline": strategy_cohort(args, base, recovery, 12, 21, BASELINE_NATIVE_SHA, True),
-             "candidate": strategy_cohort(args, base, recovery, 22, 31, CANDIDATE_NATIVE_SHA, True)}
-    seen = {r["n"] for items in prior.values() for r in items}
-    states = ([recovery.read_json(legacy)] if legacy.exists() else []) + [s for _,s in histories]
-    hashes = {"baseline": BASELINE_NATIVE_SHA, "candidate": CANDIDATE_NATIVE_SHA}
+def reusable_prior_rows(args, base, recovery, folder, legacy, histories, profile=STANDARD_PROFILE):
+    # Only include verified receipts from the same profile. A G2/S0 game
+    # from the old German experiment is not a Soviet trial control game.
+    hashes=profile_hashes(profile)
+    prior={"baseline":[],"candidate":[]}
+    if profile==STANDARD_PROFILE:
+        prior={"baseline":strategy_cohort(args,base,recovery,12,21,BASELINE_NATIVE_SHA,True),
+               "candidate":strategy_cohort(args,base,recovery,22,31,CANDIDATE_NATIVE_SHA,True)}
+    seen={r["n"] for items in prior.values() for r in items}
+    all_seen=set()
+    states=([recovery.read_json(legacy)] if legacy.exists() else [])+[st for _,st in histories]
     for state in states:
-        for receipt in state.get("completed", []):
-            policy = receipt.get("policy")
-            require(policy in hashes and receipt.get("native_controller_sha256") == hashes[policy],
+        p=ledger_profile(state)
+        for receipt in state.get("completed",[]):
+            name=receipt.get("campaign")
+            require(isinstance(name,str) and campaign_number(name) is not None,"Invalid training receipt campaign")
+            n=campaign_number(name)
+            require(n>=NIGHT030_FIRST and n not in all_seen,"Duplicate or invalid earlier training receipt")
+            all_seen.add(n)
+            if p!=profile:continue
+            policy=receipt.get("policy")
+            require(policy in hashes and receipt.get("native_controller_sha256")==hashes[policy],
                     "Earlier receipt policy does not match pinned native controller")
-            row = night030_row(args, base, recovery, folder, receipt, hashes[policy])
-            require(row["n"] >= NIGHT030_FIRST and row["n"] not in seen,
-                    "Duplicate or invalid earlier training receipt")
-            seen.add(row["n"])
-            prior[policy].append(row)
+            row=night030_row(args,base,recovery,folder,receipt,hashes[policy])
+            require(row["n"]==n and n not in seen,"Duplicate or invalid earlier training receipt")
+            seen.add(n);prior[policy].append(row)
+    if profile==SOVIET_PROFILE:
+        # Historical trial order is itself a guard against cohort cherry-picking.
+        sequence=sorted((r["n"],k) for k,rs in prior.items() for r in rs)
+        require(len(sequence)<=2*S1_TRIAL_TARGET and all(k==("baseline" if i%2==0 else "candidate")
+                    for i,(_,k) in enumerate(sequence)),"S1 trial history is not strictly alternating")
     return prior
+
+def guard_s1_assignments(histories,archives,run,fresh):
+    """Never silently omit a native result after an interrupted trial receipt."""
+    trial_states=[st for _,st in histories if ledger_profile(st)==SOVIET_PROFILE]
+    completed={}
+    for st in trial_states:
+        for rec in st.get("completed",[]):
+            name=rec.get("campaign");policy=rec.get("policy")
+            require(isinstance(name,str) and campaign_number(name) is not None and name not in completed
+                    and policy in profile_hashes(SOVIET_PROFILE),"Invalid or duplicate S1 assignment receipt")
+            require(rec.get("native_controller_sha256")==profile_hashes(SOVIET_PROFILE)[policy],
+                    "S1 completed assignment hash mismatch")
+            completed[name]=policy
+    for st in trial_states:
+        name=st.get("current_campaign")
+        if name is None:continue
+        policy=st.get("current_policy")
+        require(isinstance(name,str) and campaign_number(name) is not None and policy in profile_hashes(SOVIET_PROFILE),
+                "Invalid held S1 assignment")
+        if name in completed:
+            require(completed[name]==policy,"S1 held assignment differs from completed policy")
+        elif name in archives:
+            raise RuntimeError("S1 campaign finished without a verified trial receipt; reconciliation required; do not start another game")
+        else:
+            require(not fresh and name==run.name,"S1 assignment without matching checkpoint; review before starting another game")
+
 
 READ_ONLY_EXIT_RETRIES=2
 
@@ -2125,35 +2249,57 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
         (run, _, pending), archives, fresh = select_run(base, parent, recovery)
         first = campaign_number(run.name)
         resume_pending = not fresh and getattr(args,"maintenance_action",None)=="resume-training"
+        profile=getattr(args,"training_profile",None) or STANDARD_PROFILE
+        prior_batch=histories[-1][1] if histories else {}
         if resume_pending:
+            # A checkpoint may only resume under its previous explicit profile.
             require(pending.get("apply_intent") is None and pending.get("apply_started_stage")==pending.get("completed_stage"),"Unresolved apply: automatic resume held")
-            prior_batch=histories[-1][1] if histories else {}
-            policy="baseline" if first%2==0 else "candidate"
-            require(prior_batch.get("status")=="stopped" and prior_batch.get("current_campaign")==run.name and prior_batch.get("current_policy")==policy and pending.get("native_controller_sha256")==({"baseline":BASELINE_NATIVE_SHA,"candidate":CANDIDATE_NATIVE_SHA}[policy]),"No matching stopped batch and pinned policy for this checkpoint")
+            profile=ledger_profile(prior_batch)
+            policy=prior_batch.get("current_policy")
+            ph=profile_hashes(profile)
+            require(prior_batch.get("status")=="stopped" and prior_batch.get("current_campaign")==run.name
+                    and policy in ph and pending.get("native_controller_sha256")==ph[policy],
+                    "No matching stopped batch and pinned policy for this checkpoint")
         require((fresh and pending is None or resume_pending) and first >= NIGHT030_FIRST and
                 set(archives) == {campaign_name(i) for i in range(1, first)},
                 "Expected contiguous verified archives and no unresolved campaign")
+        guard_s1_assignments(histories,archives,run,fresh)
         verify_archives(base, parent, recovery, archives)
-        paths, hashes = night030_inputs(root, base)
-        prior = reusable_prior_rows(args, base, recovery, folder, legacy, histories)
+        paths, hashes = training_inputs(root, base, profile)
+        prior = reusable_prior_rows(args, base, recovery, folder, legacy, histories,profile)
+        rows={"baseline":[],"candidate":[]}
+        if resume_pending:
+            require(trial_policy(profile,first,prior,rows)==prior_batch.get("current_policy"),
+                    "Resume would change previously pinned strategy")
+        if profile==SOVIET_PROFILE:
+            trial_policy(profile,first,prior,rows) # fails closed after the 40-game pilot
         availability = ollama_status()
         require(shutil.disk_usage(root).free >= 5*1024**3, "Less than 5 GiB free; no game launched")
         # Preflight time counts against the requested deadline.
         duration = (datetime.datetime.fromisoformat(deadline) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
         require(duration >= 480, "Not enough time remains to begin a new game")
         limit = min(TRAIN_MAX_GAMES, 1000000 - first)
+        smoke_pair=False
+        if profile==SOVIET_PROFILE:
+            prior_count=sum(len(v) for v in prior.values())
+            limit=min(limit,2*S1_TRIAL_TARGET-prior_count)
+            # First native pair is deliberately bounded even with a longer
+            # authorized window; a later explicit invocation continues pilot.
+            smoke_pair=prior_count<2
+            if smoke_pair:limit=min(limit,2-prior_count)
+        require(limit>0,"No remaining training games")
         batch_id = "batch-reusable-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(6)
         batch = folder / batch_id
         batch.mkdir(mode=0o700)
         ledger = batch / "batch.json"
-        rows = {"baseline": [], "candidate": []}
         durations = []
         start = time.monotonic()
         state = {"schema": TRAINING_SCHEMA, "batch_id": batch_id, "created_utc": now(),
+                 "training_profile":profile, "policy_labels":profile_labels(profile),
                  "deadline_utc": deadline, "duration_seconds": duration, "limit": limit,
                  "status": "running", "prior_verified": len(archives), "completed": [],
                  "current_campaign": None, "current_policy": None, "strategy_hashes": hashes,
-                 "comparison": training_progress(prior, rows)}
+                 "comparison": training_progress(prior, rows,profile)}
         if resume_pending:state["resumed_from_batch"]=prior_batch["batch_id"]
         record(ledger, state)
         def finish(status, reason):
@@ -2162,10 +2308,11 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
                 except Exception as exc:evidence.say("DEFERRED EVALUATION RETRY HELD: "+str(exc)[:200])
             record(ledger, state, status=status, stop_reason=reason, completed_utc=now(),
                    elapsed_seconds=round(time.monotonic()-start,1),
-                   comparison=training_progress(prior, rows))
+                   comparison=training_progress(prior, rows,profile))
             evidence.say("REUSABLE TRAINING RECEIPT: " + json.dumps(night030_compact(state), separators=(",", ":")))
         try:
-            evidence.say("REUSABLE TRAINING START: " + batch_id + "; deadline=" + deadline)
+            evidence.say("REUSABLE TRAINING START: " + batch_id + "; deadline=" + deadline+
+                         "; profile="+profile)
             awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-s", "-w", str(os.getpid())],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(0.15)
@@ -2186,13 +2333,13 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
                     return 0
                 require(awake.poll() is None, "Sleep assertion ended")
                 n = first+i
-                policy = "baseline" if n % 2 == 0 else "candidate"
+                policy = trial_policy(profile,n,prior,rows)
                 (expected, _, pending), previous, is_fresh = select_run(base, parent, recovery)
                 require((is_fresh and pending is None or (resume_pending and i==0 and not is_fresh and pending.get("apply_intent") is None and pending.get("apply_started_stage")==pending.get("completed_stage"))) and expected.name == campaign_name(n) and
                         set(previous) == {campaign_name(j) for j in range(1,n)},
                         "Unexpected unresolved or missing campaign; no replay")
                 verify_archives(base, parent, recovery, archives)
-                paths, hashes = night030_inputs(root, base)
+                paths, hashes = training_inputs(root, base,profile)
                 availability = ollama_status()
                 # Recheck both time and stop after the potentially expensive archive validation.
                 if stop.exists() or global_stop.exists():
@@ -2231,11 +2378,16 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
                 durations.append(time.monotonic()-t)
                 record(ledger, state, current_campaign=None, current_policy=None,
                        elapsed_seconds=round(time.monotonic()-start,1),
-                       comparison=training_progress(prior,rows))
+                       comparison=training_progress(prior,rows,profile))
                 evidence.say("REUSABLE TRAINING PROGRESS: " + str(len(state["completed"])) + " verified; winner=" + receipt["winner"])
                 if receipt["local_ai"] != "completed":
                     evidence.say("EVALUATION DEFERRED: " + expected.name + "; verified game retained; training continues")
-            finish("completed", "safety game-count cap")
+            end_count=sum(len(prior[k])+len(rows[k]) for k in rows)
+            reason=("S1 native smoke pair complete; review before another explicit trial"
+                    if smoke_pair and end_count==2
+                    else "S1 trial target reached; review required" if profile==SOVIET_PROFILE
+                    and end_count==2*S1_TRIAL_TARGET else "safety game-count cap")
+            finish("completed",reason)
             return 0
         except BaseException as exc:
             finish("stopped", type(exc).__name__ + ": " + str(exc)[:200])
@@ -2258,7 +2410,7 @@ def execute(args, evidence, base, recovery, anchor, anchor_sha, proof):
         return execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof)
     if action == "status":
         require(args.inspect_only, "Training status must use read-only command")
-        evidence.say("REUSABLE TRAINING STATUS: " + json.dumps(reusable_training_status(args.root,recovery), separators=(",",":")))
+        evidence.say("REUSABLE TRAINING STATUS: " + json.dumps(reusable_training_status(args.root,recovery,getattr(args,"training_profile",None)), separators=(",",":")))
         return 0
     if action == "stop":
         require(getattr(args, "approved_training", False) is True and not args.inspect_only,

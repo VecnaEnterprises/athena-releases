@@ -1,10 +1,16 @@
 {
-  "release": "battle-for-moscow-day5-recovery-036",
+  "release": "battle-for-moscow-day6-soviet-trial-037",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "fa883504aa703dbe132b1032ab2e5488144eed4b7fd46eb84dd9d0e20089ad06",
-      "sha256": "3a7f8812824364017c2b770038a28ed600c094a4fda803e5ff94c5f547cc6f83",
+      "before": "3a7f8812824364017c2b770038a28ed600c094a4fda803e5ff94c5f547cc6f83",
+      "sha256": "c5b36a8a4f0bea8774244e6291989aa61fef7b0913f5f3343b330029a2ac1ac3",
+      "encoding": "raw"
+    },
+    {
+      "path": "Remote/athena_recovery.py",
+      "before": "bcd5545e3f506c2558ee81348aa8b2cbb8222a90eea9316e1271fc0dd1e4ca98",
+      "sha256": "b9d9a2464bf61c295531aa2b01ad6a3839e69bec7c8db44ae1441a16fe8e85fe",
       "encoding": "raw"
     }
   ]

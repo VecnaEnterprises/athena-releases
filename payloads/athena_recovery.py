@@ -545,6 +545,8 @@ def parse_request(argv=None):
     ap.add_argument("--approved-remote-resume",action="store_true",help="Explicit authorization for the fixed remote resume command; board must be untouched.")
     ap.add_argument("--training-action",choices=("start","status","stop"),
                     help="Dedicated local training operation; never a generic command.")
+    ap.add_argument("--training-profile",choices=("soviet-s1",),
+                    help="Explicit, bounded S0/S1 strategy pilot or read-only pilot status; default training unchanged.")
     ap.add_argument("--approved-training",action="store_true",
                     help="Explicit authorization for a fixed local training start/stop command.")
     window=ap.add_mutually_exclusive_group()
@@ -554,14 +556,14 @@ def parse_request(argv=None):
     ap.add_argument("--approved-maintenance",action="store_true")
     args=ap.parse_args(argv);args.root=args.root.expanduser().resolve()
     if args.maintenance_action:
-        if args.root!=DEFAULT_ROOT.resolve() or args.training_action or args.approved_training or args.training_minutes is not None or args.training_until is not None or args.reload_final or args.approved_remote_resume or args.inspect_only or args.policy!="ollama":
+        if args.root!=DEFAULT_ROOT.resolve() or args.training_action or args.training_profile or args.approved_training or args.training_minutes is not None or args.training_until is not None or args.reload_final or args.approved_remote_resume or args.inspect_only or args.policy!="ollama":
             ap.error("Maintenance must be a fixed standalone Athena action")
         if args.approved_maintenance!=(args.maintenance_action in MUTATING_MAINTENANCE):
             ap.error("Maintenance authorization mismatch")
         return args
     if args.approved_maintenance:ap.error("Maintenance action required")
     if args.training_action is None:
-        if args.approved_training or args.training_minutes is not None or args.training_until is not None:
+        if args.training_profile or args.approved_training or args.training_minutes is not None or args.training_until is not None:
             ap.error("Training authorization and window require an explicit training action.")
         return args
     if args.root!=DEFAULT_ROOT.resolve() or args.reload_final or args.approved_remote_resume or args.policy!="ollama":
@@ -583,8 +585,8 @@ def parse_request(argv=None):
         if args.approved_training:
             ap.error("Status is read-only and does not use start/stop authorization.")
         args.inspect_only=True
-    elif not args.approved_training or args.inspect_only:
-        ap.error("Training stop requires explicit local authorization.")
+    elif args.training_profile or not args.approved_training or args.inspect_only:
+        ap.error("Training stop requires explicit local authorization and targets only the active batch.")
     return args
 
 def main():
@@ -607,7 +609,7 @@ def main():
         try:
             import athena_play
             if args.training_action=="status":
-                result=athena_play.reusable_training_status(args.root,sys.modules[__name__])
+                result=athena_play.reusable_training_status(args.root,sys.modules[__name__],args.training_profile)
             else:
                 result=athena_play.reusable_training_stop(args.root,sys.modules[__name__])
             print(json.dumps(result,separators=(",",":")))

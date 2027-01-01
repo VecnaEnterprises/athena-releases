@@ -1,0 +1,75 @@
+patching file src/athena/campaign/HardenedCampaignAgent.java
+PASS: no threat: no coverage credit
+PASS: enemy threatens unoccupied approach
+PASS: exclude moving unit from its own coverage
+PASS: another field unit already covers approach
+PASS: evaluate original occupied hex as vacated by mover
+PASS: do not reward an already occupied approach
+PASS: an occupied enemy hex is not an empty approach
+PASS: enemy on objective counts as threat; friendly garrison does not close gaps
+PASS: fill a threatened opening
+PASS: give marginal credit for supporting multiple openings
+PASS: bound coverage scoring
+PASS: prefer defensible terrain near threatened objective
+PASS: prefer supported inner defense during immediate pressure
+PASS: prepare outer screen before immediate contact
+PASS: no unrelated distant-threat bonus
+PASS: no bonus outside defense area
+PASS: preserve fixed objective garrison priority
+PASS: lost objective: assemble a supported retaking force
+PASS: bound incentives for unsupported contact
+PASS: rebuild engaged supported inner defender first
+PASS: no distant restoration bonus
+PASS: no emergency rebuild without near threat
+PASS: permit eligible objective recapture attack
+PASS: permit eligible immediate defensive attack
+PASS: decline marginal noncritical counterattack
+PASS: allow stronger field-unit counterattack
+PASS: avoid risking screen on marginal attack
+PASS: allow high-odds screen counterattack
+PASS: decline remote marginal attack
+PASS: allow high-odds remote opportunity
+PASS: prioritize immediate threat over optional field attack
+PASS: prefer preserving screen when comparable attack available
+PASS: all fixture distances and screen counts reject subminimum odds
+S1 strategic fixtures passed: 33
+PASS: no threat: no coverage credit
+PASS: enemy threatens unoccupied approach
+PASS: exclude moving unit from its own coverage
+PASS: another field unit already covers approach
+PASS: evaluate original occupied hex as vacated by mover
+PASS: do not reward an already occupied approach
+PASS: an occupied enemy hex is not an empty approach
+PASS: enemy on objective counts as threat; friendly garrison does not close gaps
+PASS: fill a threatened opening
+PASS: give marginal credit for supporting multiple openings
+PASS: bound coverage scoring
+PASS: prefer defensible terrain near threatened objective
+PASS: prefer supported inner defense during immediate pressure
+PASS: prepare outer screen before immediate contact
+PASS: no unrelated distant-threat bonus
+PASS: no bonus outside defense area
+PASS: preserve fixed objective garrison priority
+PASS: lost objective: assemble a supported retaking force
+PASS: bound incentives for unsupported contact
+PASS: rebuild engaged supported inner defender first
+PASS: no distant restoration bonus
+PASS: no emergency rebuild without near threat
+PASS: permit eligible objective recapture attack
+PASS: permit eligible immediate defensive attack
+PASS: decline marginal noncritical counterattack
+PASS: allow stronger field-unit counterattack
+PASS: avoid risking screen on marginal attack
+PASS: allow high-odds screen counterattack
+PASS: decline remote marginal attack
+PASS: allow high-odds remote opportunity
+PASS: prioritize immediate threat over optional field attack
+PASS: prefer preserving screen when comparable attack available
+PASS: all fixture distances and screen counts reject subminimum odds
+S1 strategic fixtures passed: 33
+Verified original JAR SHA-256: 52bf9e9b6b562ec8925179586ed8c56c525a4e4193d868fcf8f4799997de5c8b
+Only existing class replaced: athena/campaign/HardenedCampaignAgent$Game.class
+New class: athena/campaign/SovietDefensePolicy.class
+Experimental JAR SHA-256: 1dd0c4e78b9b30e7d66c2c93eb66978c3769e9cfce16dde50b6de12e716f9027
+All other original JAR entries and manifest identical.
+PASS: experimental Game and SovietDefensePolicy classes resolve with full JVM verification

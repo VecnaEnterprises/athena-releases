@@ -1,0 +1,73 @@
+--- a/src/athena/campaign/HardenedCampaignAgent.java
++++ b/src/athena/campaign/HardenedCampaignAgent.java
+@@ -331,6 +331,31 @@
+         // Deterministic game-only strategic evaluation. Movement generation,
+         // route validation, legal deployments and native resolution are unchanged.
+         record Position(int value,int friendly,int hostile,int hostileStrength){}
++        // S1: read actual board occupancy. The moving unit is removed from
++        // BOTH candidate evaluations, so only its marginal coverage counts.
++        int nearestGerman(Map<String,Piece> occ){
++            int nearest=Integer.MAX_VALUE;
++            for(var e:occ.entrySet())if(e.getValue().faction().equals("German"))
++                nearest=Math.min(nearest,moscowDistances.getOrDefault(e.getKey(),Integer.MAX_VALUE));
++            return nearest;
++        }
++        boolean openThreatenedApproach(FullTurnAgent.Hex h,Map<String,Piece> occ,String movingId){
++            if(moscowDistances.get(h.label())!=1)return false;
++            return SovietDefensePolicy.uncoveredApproach(h,grid.neighbors(h),grid.byLabel.get(MOSCOW),
++                movingId,n->occ.get(n.label()),Piece::id,Piece::faction);
++        }
++        int sovietPositionBonus(FullTurnAgent.Hex h,Map<String,Piece> occ,String movingId,
++                               int distance,int friendly,int hostile,boolean terrain){
++            if(distance==0||distance>3)return 0;
++            int nearest=nearestGerman(occ);
++            boolean fills=false;int supports=0;
++            if(nearest<=3&&distance<=2){
++                fills=openThreatenedApproach(h,occ,movingId);
++                for(var n:grid.neighbors(h))if(openThreatenedApproach(n,occ,movingId))supports++;
++            }
++            return SovietDefensePolicy.positionBonus(distance,friendly,hostile,terrain,
++                "Soviet".equals(owners.get(MOSCOW)),nearest,fills,supports);
++        }
+         Position position(FullTurnAgent.Hex h,String f,Map<String,Piece> occ,String movingId){
+             int d=moscowDistances.get(h.label()),friendly=0,hostile=0,hostileStrength=0;
+             for(var n:grid.neighbors(h)){
+@@ -348,6 +373,7 @@
+                 : -3*Math.max(0,d-2)-2*Math.max(0,2-d)+5*friendlyTerrain+2*ownCity
+                     +3*Math.min(friendly,2)+2*(hostile>0&&friendly>0?1:0)-3*hostile
+                     -(hostileStrength/6)*(friendly==0?3:1);
++            if(f.equals("Soviet"))value+=sovietPositionBonus(h,occ,movingId,d,friendly,hostile,friendlyTerrain>0);
+             if(h.label().equals(MOSCOW))value+=100;
+             return new Position(value,friendly,hostile,hostileStrength);
+         }
+@@ -384,7 +410,10 @@
+             int d=moscowDistances.get(p.hex());
+             // Rebuild units genuinely involved near the objective, rather than
+             // automatically spending the scarce German point on a distant unit.
+-            return pos.value()+strength(p)+10+Math.max(0,7-d)+3*Math.min(2,pos.hostile());
++            int value=pos.value()+strength(p)+10+Math.max(0,7-d)+3*Math.min(2,pos.hostile());
++            if(p.faction().equals("Soviet"))value+=SovietDefensePolicy.restorationBonus(
++                d,pos.friendly(),pos.hostile(),nearestGerman(occ));
++            return value;
+         }
+         List<MovePath> options(Board b,String phase,Set<String> used){
+             s.noCombat(b);var occ=grid.occupants(b);String f=side(phase);var zoc=grid.enemyZoc(b,f);
+@@ -518,8 +547,17 @@
+                     for(int i=0;i<ids.size();i++)if((mask&(1<<i))!=0)part.add(ids.get(i));
+                     Odds o=oddsDetail(b,d,part);
+                     if(o.rules()<2||o.rules()!=o.nativeExpected())continue;
+-                    if(f.equals("Soviet")&&moscowDistances.get(d.hex())>3&&o.rules()<3)continue;
+                     int priority=attackPriority(b,d,part,o,f);
++                    if(f.equals("Soviet")){
++                        int targetDistance=moscowDistances.get(d.hex()),screenAttackers=0;
++                        for(var n:grid.neighbors(grid.at(d))){
++                            Piece q=occ.get(n.label());
++                            if(q!=null&&part.contains(q.id())&&moscowDistances.get(n.label())==1)
++                                screenAttackers++;
++                        }
++                        if(!SovietDefensePolicy.allowsAttack(targetDistance,o.rules(),screenAttackers))continue;
++                        priority+=SovietDefensePolicy.attackAdjustment(targetDistance,screenAttackers);
++                    }
+                     candidates.add(new RankedBattle(new FullTurnAgent.Battle(d.id(),List.copyOf(part),o.rules()),priority));
+                 }
+             }

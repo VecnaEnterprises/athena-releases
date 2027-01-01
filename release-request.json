@@ -1,16 +1,10 @@
 {
-  "release": "battle-for-moscow-maintenance-034",
+  "release": "battle-for-moscow-day5-reporting-035",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "da2eaadfdc2b81ec6ef8fe9f14bfcd968d6d56d8f52a1d39f0327e17880f39d9",
-      "sha256": "597c6633fe76a4a168276039d40692ac7cc43d1966ab65cf4e8e99a7fa9f627e",
-      "encoding": "raw"
-    },
-    {
-      "path": "Remote/athena_recovery.py",
-      "before": "7a6431b894e9a1aca9325909d5a0258865b3752498402c972297211d6cc7f6a7",
-      "sha256": "bcd5545e3f506c2558ee81348aa8b2cbb8222a90eea9316e1271fc0dd1e4ca98",
+      "before": "597c6633fe76a4a168276039d40692ac7cc43d1966ab65cf4e8e99a7fa9f627e",
+      "sha256": "fa883504aa703dbe132b1032ab2e5488144eed4b7fd46eb84dd9d0e20089ad06",
       "encoding": "raw"
     }
   ]

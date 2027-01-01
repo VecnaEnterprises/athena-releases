@@ -1,10 +1,10 @@
 {
-  "release": "battle-for-moscow-day5-reporting-035",
+  "release": "battle-for-moscow-day5-recovery-036",
   "files": [
     {
       "path": "Remote/athena_play.py",
-      "before": "597c6633fe76a4a168276039d40692ac7cc43d1966ab65cf4e8e99a7fa9f627e",
-      "sha256": "fa883504aa703dbe132b1032ab2e5488144eed4b7fd46eb84dd9d0e20089ad06",
+      "before": "fa883504aa703dbe132b1032ab2e5488144eed4b7fd46eb84dd9d0e20089ad06",
+      "sha256": "3a7f8812824364017c2b770038a28ed600c094a4fda803e5ff94c5f547cc6f83",
       "encoding": "raw"
     }
   ]

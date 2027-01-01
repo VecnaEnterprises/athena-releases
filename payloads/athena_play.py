@@ -261,7 +261,8 @@ def reliability_recovered(run,turn):
 def reliability_finish(run,status,elapsed):
     state=reliability_read(run)
     if state is None:return
-    state.update(status=status,finished_utc=now(),elapsed_seconds=round(elapsed,1))
+    prior=state.get("elapsed_seconds",0) if state.get("status")=="stopped" else 0
+    state.update(status=status,finished_utc=now(),elapsed_seconds=round(prior+elapsed,1))
     reliability_write(run,state)
 
 def reliability_summary(root,names=None):
@@ -292,6 +293,28 @@ def reliability_summary(root,names=None):
             "recent_events":[{**e,"campaign":st["campaign"],"campaign_status":st.get("status")} for st,e in events[-4:]],
             "scope":"Managed native calls and startup readiness; deliberate closes excluded; historical games without ledger unmonitored."}
 
+class ReadOnlyPlayerExit(RuntimeError):
+    """A positively observed loss of the managed Player, outside native apply."""
+    def __init__(self,mode,turn,pid,source,sha):
+        super().__init__("Managed Player absent during "+mode)
+        self.mode,self.turn,self.pid,self.source,self.sha=mode,turn,pid,source,sha
+
+def readonly_exit_or_hold(base,system,player,source,sha,folder,mode,turn):
+    # A failed read-only receipt must not show any gameplay, save, or assertion.
+    # Never treat an unknown rule/board error as a recoverable process exit.
+    require(mode in ("dry-run","verify-final"),"Not a read-only native operation")
+    report=folder/"report.txt"
+    require(not folder.is_symlink() and not report.is_symlink(),"Unsafe read-only evidence")
+    lines=report.read_text(errors="strict").splitlines() if report.is_file() else []
+    require(not any(x.startswith(("STOP:","ACTION START:","ROLL INTENT:","NATIVE RESULT:",
+                                  "SAVE PASSED:","PHASE CHECKPOINT:","BATTLE CHECKPOINT:")) for x in lines),
+            "Read-only process exit has unsafe or contradictory evidence; hold")
+    dest=folder/(targetname(turn) if mode=="dry-run" else "Verification_Only.vsav")
+    require(not dest.exists() and not dest.is_symlink() and source.is_file() and not source.is_symlink()
+            and base.digest(source)==sha and player.pid not in system.all_players(),
+            "Read-only exit or checkpoint not proved")
+    raise ReadOnlyPlayerExit(mode,turn,player.pid,source,sha)
+
 def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha,inject=False):
     folder.mkdir()
     if inject:
@@ -300,7 +323,13 @@ def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn
     players=system.players()
     if player.pid not in players:
         reliability_event(campaign_run(source),"planned_fault" if inject else "unexpected_player_exit",turn,mode,player.pid,"managed PID absent before native attach")
-    require(players==[player.pid] and base.digest(source)==sha and base.digest(jar)==JAR_SHA,"Native attach integrity guard failed")
+    require(base.digest(source)==sha and base.digest(jar)==JAR_SHA,"Native attach integrity guard failed")
+    if player.pid not in players:
+        if mode=="apply":
+            require(player.pid not in system.all_players(),"Managed PID observation inconsistent")
+            raise InterruptedApply("Managed native Player absent before apply attach")
+        readonly_exit_or_hold(base,system,player,source,sha,folder,mode,turn)
+    require(players==[player.pid],"Native attach integrity guard failed")
     system.check_command(player.pid,source)
     report=folder/"report.txt"
     dest=folder/(targetname(turn) if mode!="verify-final" else "Verification_Only.vsav")
@@ -312,6 +341,8 @@ def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn
             # Timeout and observed process loss are distinct observations.
             kind="unexpected_player_exit" if player.pid not in system.players() else "native_timeout"
             reliability_event(campaign_run(source),"planned_fault" if inject else kind,turn,mode,player.pid,"native client timeout")
+            if kind=="unexpected_player_exit" and mode!="apply":
+                readonly_exit_or_hold(base,system,player,source,sha,folder,mode,turn)
             raise InterruptedApply("Native client timed out") from exc
     text=report.read_text(errors="strict") if report.is_file() else ""
     player_alive=player.pid in system.players()
@@ -322,6 +353,8 @@ def native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn
             stops=[recovery.redact(line)[:135] for line in text.splitlines() if line.startswith("STOP:")]
             detail="exit="+str(r.returncode)+(("; "+stops[-1]) if stops else "; no native STOP receipt")
             reliability_event(campaign_run(source),"native_client_failure",turn,mode,player.pid,detail)
+    if mode!="apply" and not player_alive:
+        readonly_exit_or_hold(base,system,player,source,sha,folder,mode,turn)
     if mode=="apply" and not any(x.startswith("STOP:") for x in text.splitlines()):
         faults={"outcome":"INJECTED INTERRUPTION: verified native loss before individual battle commit",
                 "commit":"INJECTED INTERRUPTION: verified individual battle committed"}
@@ -357,6 +390,8 @@ def wait_native_ready(base,recovery,evidence,system,player,source,run,turn,phase
 def read_only_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha,run,phase):
     require(mode in ("dry-run","verify-final"),"Read-only modal retry cannot apply gameplay")
     try:return native_call(base,recovery,evidence,system,player,jar,source,folder,mode,turn,sha)
+    except ReadOnlyPlayerExit:
+        raise
     except RuntimeError:
         report=folder/"report.txt"
         if not report.is_file() or report.is_symlink():raise
@@ -457,9 +492,14 @@ def start_or_adopt(base,recovery,evidence,args,run,path,state,source,turn,sha,ph
         folder=Path(tempfile.mkdtemp(prefix="launch_",dir=run));player=system.launch(module,source,folder/"player.log")
         record(path,state,player_pid=player.pid,player_source=str(source),player_profile="isolated",launch_intent=None,last_event="loading campaign checkpoint")
     try:wait_native_ready(base,recovery,evidence,system,player,source,run,turn,phase,sha)
-    except Exception:
+    except Exception as exc:
         kind="unexpected_player_exit" if player.pid not in system.players() else "startup_readiness_failure"
         reliability_event(run,kind,turn,"startup",player.pid,phase)
+        # Only the exact exit signal from wait_ready is eligible; an unknown
+        # dialog, rule mismatch, timeout, or attach error still requires review.
+        if (kind=="unexpected_player_exit" and str(exc)=="Player exited before checkpoint was ready"
+                and player.pid not in system.all_players() and base.digest(source)==sha):
+            raise ReadOnlyPlayerExit("startup",turn,player.pid,source,sha) from exc
         raise
     return system,player
 def retire_owned(system,player,source):
@@ -1991,6 +2031,69 @@ def reusable_prior_rows(args, base, recovery, folder, legacy, histories):
             prior[policy].append(row)
     return prior
 
+READ_ONLY_EXIT_RETRIES=2
+
+def recover_readonly_exit(base,recovery,evidence,root,expected,exc,attempt):
+    """Revalidate the last durable checkpoint before rerunning the SAME game.
+    Called only under the existing native and batch locks; never replays apply.
+    """
+    (run,path,state),_,fresh=select_run(base,root/"Campaigns",recovery)
+    require(not fresh and run==expected and state.get("status")=="stopped",
+            "No exact stopped campaign for read-only recovery")
+    require(state.get("apply_intent") is None and state.get("phase_rollback") is None
+            and state.get("completed_stage")==state.get("apply_started_stage")
+            and state.get("native_controller_sha256")==JAR_SHA
+            and state.get("controller_sha256")==base.digest(Path(__file__).resolve()),
+            "Read-only recovery held by unresolved transaction or controller mismatch")
+    c,source,sha=check_history(base,run,state)
+    if c==7:
+        require(exc.turn==7,"Final checkpoint turn mismatch")
+        loaded,h=source,sha
+    else:
+        require(exc.turn==c+1,"Read-only recovery turn mismatch")
+        loaded,h,*_=resume_details(base,run,state,c+1,source,sha)
+    require(exc.mode in ("startup","dry-run","verify-final") and exc.source==loaded and exc.sha==h
+            and state.get("player_pid")==exc.pid and state.get("player_source")==str(loaded)
+            and state.get("player_profile")=="isolated" and state.get("launch_intent") is None,
+            "Read-only recovery ownership or checkpoint mismatch")
+    system=scoped_reload_system(base,recovery,evidence,loaded);system.environment()
+    active=system.all_players()
+    require(exc.pid not in active,"Recorded Player still present; recovery held")
+    # Do not create a duplicate if another Player already holds the same
+    # exact checkpoint. Unrelated Players are never adopted or terminated.
+    for pid in active:
+        try:system.check_command(pid,loaded)
+        except Exception:continue
+        raise RuntimeError("Another Player holds the same checkpoint; recovery held")
+    # A durable counter bounds retry even across later explicit resumptions.
+    prior=state.get("read_only_exit_retries",0)
+    require(type(prior) is int and 0<=prior<READ_ONLY_EXIT_RETRIES,"Read-only recovery limit reached")
+    telemetry=reliability_read(run)
+    require(telemetry is not None and telemetry["events"],"Missing process loss evidence")
+    event=telemetry["events"][-1]
+    require(event.get("kind")=="unexpected_player_exit" and event.get("mode")==exc.mode
+            and event.get("turn")==exc.turn and event.get("pid")==exc.pid
+            and "recovery_boundary_utc" not in event,"Latest process loss not proved")
+    # Do not manufacture completion: record a vetted restart boundary now; the
+    # summary credits recovery only when the entire campaign passes final reload.
+    record(path,state,read_only_exit_retries=prior+1,last_event="validated read-only Player exit; same checkpoint retry")
+    event["recovery_boundary_utc"]=now()
+    event["recovery_seconds"]=round((datetime.datetime.fromisoformat(event["recovery_boundary_utc"])
+                                    -datetime.datetime.fromisoformat(event["utc"])).total_seconds(),2)
+    reliability_write(run,telemetry)
+    evidence.say("READ-ONLY PLAYER EXIT RECOVERY: "+run.name+"; "+exc.mode+
+                 "; attempt "+str(attempt)+"; exact checkpoint unchanged; no apply replay")
+
+def execute_with_readonly_recovery(args,evidence,base,recovery,anchor,anchor_sha,proof,expected,jar,may_retry):
+    """Preserve native failure semantics; retry only explicitly proved read-only exits."""
+    for retry in range(READ_ONLY_EXIT_RETRIES+1):
+        try:
+            return execute_one(args,evidence,base,recovery,anchor,anchor_sha,proof,jar_override=jar)
+        except ReadOnlyPlayerExit as exc:
+            if retry==READ_ONLY_EXIT_RETRIES or not may_retry():
+                raise
+            recover_readonly_exit(base,recovery,evidence,args.root,expected,exc,retry+1)
+
 def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
     import fcntl, shutil, stat
     global JAR_SHA
@@ -2102,7 +2205,13 @@ def execute_reusable(args, evidence, base, recovery, anchor, anchor_sha, proof):
                 t = time.monotonic()
                 JAR_SHA = hashes[policy]
                 try:
-                    rc = execute_one(args, evidence, base, recovery, anchor, anchor_sha, proof, jar_override=paths[policy])
+                    def may_retry():
+                        return (not stop.is_symlink() and not global_stop.is_symlink()
+                                and not stop.exists() and not global_stop.exists()
+                                and awake.poll() is None and shutil.disk_usage(root).free>=5*1024**3
+                                and reusable_can_start(time.monotonic()-start,duration,durations))
+                    rc=execute_with_readonly_recovery(args,evidence,base,recovery,anchor,anchor_sha,proof,
+                                                      expected,paths[policy],may_retry)
                 finally:
                     JAR_SHA = CANDIDATE_NATIVE_SHA
                 if rc != 0:
